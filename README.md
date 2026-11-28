@@ -112,6 +112,34 @@ At run time, `export MPICH_GPU_SUPPORT_ENABLED=1` enables GPU-aware MPI (needed 
 Each node has a 3.2 TB local SSD at `/local/scratch` (wiped between jobs); `--model-stage /local/scratch` copies
 the model there once per node at startup instead of having every node read it from Eagle.
 
+**Applications built with PrgEnv-nvidia (or PrgEnv-nvhpc).** The engine needs PrgEnv-gnu, but the profiler
+must be built in the application's programming environment: each PrgEnv has its own Cray MPICH library, and
+`libvibeprof.so` runs inside the application's processes. Build the two parts separately, in two shells (or with
+`module swap` in between):
+
+```bash
+# 1. the engine, under PrgEnv-gnu (modules as above), without the profiler
+cd ~/projects/vibeprof && rm -rf build
+cmake -S . -B build -DVIBEPROF_BUILD_PROFILER=OFF \
+  -DCMAKE_C_COMPILER=cc -DCMAKE_CXX_COMPILER=CC \
+  -DCMAKE_CUDA_COMPILER=$(which nvcc) -DCMAKE_CUDA_HOST_COMPILER=$(which g++) \
+  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80 -DLLAMA_CPP_DIR=$HOME/sources/llama.cpp
+cmake --build build -j 16
+
+# 2. the profiler, with the application's modules
+module load PrgEnv-nvidia cuda/13.0 craype-x86-milan craype-accel-nvidia80
+cmake -S vibeprof -B vibeprof/build -DCMAKE_C_COMPILER=cc -DCMAKE_CXX_COMPILER=CC -DVIBEPROF_BUILD_TESTS=OFF
+cmake --build vibeprof/build -j 16
+```
+
+`vibeprof-srun` and the tools find the engine in `build/` and the profiler in `vibeprof/build/` (if an older
+`build/vibeprof/` from a combined build is still there, the newer `libvibeprof.so` is used, with a note).
+`-DVIBEPROF_BUILD_TESTS=OFF` skips the test programs, including `gpu_toy`, whose CUDA host compiler would
+otherwise be the system `g++`. The engine records the build environment's Cray PE library directories
+(`CRAY_LD_LIBRARY_PATH`) as its run path, so it finds its own MPI inside a job that loads the application's
+modules. Load those modules in the job script too, since the ranks inherit the job's environment
+(`libcudart.so.13: cannot open shared object file` from the application means `cuda/13.0` is not loaded).
+
 **Model memory.** llama.cpp memory-maps the GGUF, so the ranks of a node share one copy of the weights in the
 page cache rather than each holding its own; GPU ranks also copy their weights to GPU memory. Those cached pages
 are reclaimable: when an application needs the memory the kernel drops them and reads them back on use, which

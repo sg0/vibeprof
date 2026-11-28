@@ -8,6 +8,7 @@ if (NOT CMAKE_BUILD_TYPE)
 endif()
 
 find_package(MPI REQUIRED COMPONENTS C CXX)
+option(VIBEPROF_BUILD_TESTS "build the test programs (toy, simulated GPU, gpu_toy)" ON)
 
 # collector: markers + MPI wrappers (LD_PRELOAD or link)
 add_library(vibeprof SHARED src/collector.cpp src/gpu_cupti.cpp)
@@ -23,6 +24,7 @@ add_library(vibeperturb SHARED src/perturb.cpp)
 target_include_directories(vibeperturb PRIVATE src)
 target_link_libraries(vibeperturb PRIVATE MPI::MPI_CXX ${CMAKE_DL_LIBS})
 
+if (VIBEPROF_BUILD_TESTS)
 # toy test program with known behavior
 add_executable(vibeprof_toy tests/toy.c)
 target_link_libraries(vibeprof_toy PRIVATE vibeprof_stub MPI::MPI_C m)
@@ -70,6 +72,7 @@ if (CMAKE_CUDA_COMPILER)
                        "(set VIBEPROF_MPI_INCLUDE_DIR to the directory with mpi.h)")
     endif()
 endif()
+endif()   # VIBEPROF_BUILD_TESTS
 
 install(TARGETS vibeprof vibeprof_stub vibeperturb LIBRARY DESTINATION lib)
 install(FILES include/vibeprof.h include/vibeprof.f90 DESTINATION include)

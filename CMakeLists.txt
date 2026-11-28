@@ -54,5 +54,14 @@ if (VIBEPROF_BUILD_LLM)
 
     add_executable(vibeprof_llm src/vibeprof_llm.cpp)
     target_link_libraries(vibeprof_llm PRIVATE llama-common llama ggml MPI::MPI_CXX Threads::Threads)
+    # HPE Cray PE: the wrappers link MPI and other PE libraries by name, without a run path, so the engine
+    # would pick up whatever the run-time modules put on LD_LIBRARY_PATH. Record the build environment's
+    # PE library directories (CRAY_LD_LIBRARY_PATH) as a run path, so an engine built under PrgEnv-gnu
+    # still finds its MPI (libmpi_gnu_*) inside a job that loads another PrgEnv for the application.
+    if (DEFINED ENV{CRAY_LD_LIBRARY_PATH})
+        string(REPLACE ":" ";" _pe_rpath "$ENV{CRAY_LD_LIBRARY_PATH}")
+        list(FILTER _pe_rpath EXCLUDE REGEX "^$")
+        set_target_properties(vibeprof_llm PROPERTIES BUILD_RPATH "${_pe_rpath}" INSTALL_RPATH "${_pe_rpath}")
+    endif()
     install(TARGETS vibeprof_llm RUNTIME DESTINATION bin)
 endif()

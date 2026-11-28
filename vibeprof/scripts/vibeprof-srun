@@ -42,14 +42,23 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/.." && pwd)"
 # profiler build: the top-level build (<repo>/build/vibeprof) or a standalone one (vibeprof/build)
+# (both present: the more recently built one, with a note, e.g. a profiler rebuilt standalone in the
+# application's programming environment next to an older combined build)
 vibeprof_build() {
+  local top="$1/../build/vibeprof" own="$1/build"
+  if [[ -f "$top/libvibeprof.so" && -f "$own/libvibeprof.so" ]]; then
+    local pick="$top"; [[ "$own/libvibeprof.so" -nt "$top/libvibeprof.so" ]] && pick="$own"
+    pick="$(cd "$pick" && pwd)"
+    echo "vibeprof-srun: note: two profiler builds found; using the newer one, $pick (set VIBEPROF_LIB or --lib to choose)" >&2
+    echo "$pick"; return
+  fi
   local d
-  for d in "$1/../build/vibeprof" "$1/build"; do
+  for d in "$top" "$own"; do
     [[ -f "$d/libvibeprof.so" ]] && { (cd "$d" && pwd); return; }
   done
   echo "$(cd "$1/.." && pwd)/build/vibeprof"
 }
-lib="${VIBEPROF_LIB:-$(vibeprof_build "$root")/libvibeprof.so}"
+lib="${VIBEPROF_LIB:-}"
 out=""; report=1; rargs=(); llm_launcher="${VIBEPROF_LLM_LAUNCHER:-}"; extra=""; gpu=""; kokkos=0
 
 usage() { sed -n '2,/^set -e/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit "${1:-0}"; }
@@ -73,6 +82,7 @@ while [[ $# -gt 0 ]]; do
     *)               echo "vibeprof-srun: unknown option $1 (did you forget '--' before the launcher?)" >&2; usage 2 ;;
   esac
 done
+[[ -n "$lib" ]] || lib="$(vibeprof_build "$root")/libvibeprof.so"
 [[ $# -ge 2 ]] || { echo "vibeprof-srun: expected '-- <launcher> [launcher args] <app> [app args]'" >&2; usage 2; }
 # --lib may be a colon-separated preload list, e.g. "libvibeperturb.so:libvibeprof.so" (fault injection)
 abs=()
@@ -144,18 +154,20 @@ if [[ -n "$app" ]] && command -v ldd > /dev/null; then
     echo "vibeprof-srun: warning: $app is statically linked; LD_PRELOAD cannot intercept its MPI calls" >&2
   else
     miss="$(awk '/not found/ {print $1}' <<< "$appldd" | sort -u | tr '\n' ' ')"
-    [[ -n "$miss" ]] && { echo "vibeprof-srun: warning: $app needs libraries the loader cannot find here: $miss" >&2
+    if [[ -n "$miss" ]]; then { echo "vibeprof-srun: warning: $app needs libraries the loader cannot find here: $miss" >&2
                           echo "  load the modules it was built with (e.g. module load cuda/<ver>) or set LD_LIBRARY_PATH" >&2
-                          echo "  before vibeprof-srun; the ranks inherit this environment" >&2; }
-    appmpi="$(awk '/libmpi[._]/ {print $3}' <<< "$appldd" | head -1)"
-    libmpi="$(ldd "${abs[${#abs[@]}-1]}" 2>/dev/null | awk '/libmpi[._]/ {print $3}' | head -1)"
-    [[ -n "$appmpi" && -n "$libmpi" && "$(readlink -f "$appmpi")" != "$(readlink -f "$libmpi")" ]] &&
-      echo "vibeprof-srun: note: $app uses $appmpi, libvibeprof.so uses $libmpi (fine if they share the MPICH ABI)" >&2
+                          echo "  before vibeprof-srun; the ranks inherit this environment" >&2; }; fi
+    appmpi="$(awk '/libmpi[._]/ {print $3}' <<< "$appldd" | head -1 || true)"
+    libmpi="$(ldd "${abs[${#abs[@]}-1]}" 2>/dev/null | awk '/libmpi[._]/ {print $3}' | head -1 || true)"
+    if [[ -n "$appmpi" && -n "$libmpi" && "$(readlink -f "$appmpi")" != "$(readlink -f "$libmpi")" ]]; then
+      echo "vibeprof-srun: warning: $app uses $appmpi but libvibeprof.so uses $libmpi; build the profiler" >&2
+      echo "  in the application's programming environment, or both MPI libraries end up in each rank" >&2
+    fi
   fi
 fi
 for p in "${abs[@]}"; do
-  miss="$(ldd "$p" 2>/dev/null | awk '/not found/ {print $1}' | sort -u | tr '\n' ' ')"
-  [[ -n "$miss" ]] && echo "vibeprof-srun: warning: $(basename "$p") needs libraries the loader cannot find here: $miss" >&2
+  miss="$(ldd "$p" 2>/dev/null | awk '/not found/ {print $1}' | sort -u | tr '\n' ' ' || true)"
+  if [[ -n "$miss" ]]; then echo "vibeprof-srun: warning: $(basename "$p") needs libraries the loader cannot find here: $miss" >&2; fi
 done
 
 echo "vibeprof-srun: profile -> $out ($style launcher)" >&2

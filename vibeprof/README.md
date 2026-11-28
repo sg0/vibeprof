@@ -33,6 +33,13 @@ known behavior), and for GPU testing `libfakecuda.so` + `gpu_toy_sim` (simulated
 CMake finds nvcc, `gpu_toy` (real GPU). Building needs no CUDA toolkit: CUPTI is loaded at run time.
 The Python tools need only the standard library; `--png` needs matplotlib. Call sites are
 symbolized with `addr2line`, so build the application with `-g` for file:line sites.
+`-DVIBEPROF_BUILD_TESTS=OFF` builds only the three libraries.
+
+**Build the profiler with the application's compilers and MPI.** `libvibeprof.so` is loaded into the
+application's processes and links the MPI library of its build environment. On HPE Cray systems each
+programming environment has its own Cray MPICH build (`libmpi_gnu_*`, `libmpi_nvidia*`, ...), so a profiler
+built under another PrgEnv puts a second MPI library into every rank; `vibeprof-srun` warns when the two
+differ. The LLM engine has no such constraint (see the top-level README for split builds).
 
 ## Run
 
