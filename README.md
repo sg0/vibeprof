@@ -126,14 +126,19 @@ cmake -S . -B build -DVIBEPROF_BUILD_PROFILER=OFF \
   -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80 -DLLAMA_CPP_DIR=$HOME/sources/llama.cpp
 cmake --build build -j 16
 
-# 2. the profiler, with the application's modules
-module load PrgEnv-nvidia cuda/13.0 craype-x86-milan craype-accel-nvidia80
+# 2. the profiler, with the application's modules but without the accelerator, Darshan and XALT link additions
+module load PrgEnv-nvidia cuda/13.0 craype-x86-milan
+module unload craype-accel-nvidia80 darshan xalt
+rm -rf vibeprof/build
 cmake -S vibeprof -B vibeprof/build -DCMAKE_C_COMPILER=cc -DCMAKE_CXX_COMPILER=CC -DVIBEPROF_BUILD_TESTS=OFF
 cmake --build vibeprof/build -j 16
 ```
 
 `vibeprof-srun` and the tools find the engine in `build/` and the profiler in `vibeprof/build/` (if an older
 `build/vibeprof/` from a combined build is still there, the newer `libvibeprof.so` is used, with a note).
+With `craype-accel-nvidia80`, Darshan or XALT loaded, linking the profiler under PrgEnv-nvidia fails with
+`input file 'libvibeprof.so' is the same as output file`. The profiler has no GPU code (it loads CUPTI at run
+time), and the application brings Cray MPICH's GPU support, so load `craype-accel-nvidia80` again for the job.
 `-DVIBEPROF_BUILD_TESTS=OFF` skips the test programs, including `gpu_toy`, whose CUDA host compiler would
 otherwise be the system `g++`. The engine records the build environment's Cray PE library directories
 (`CRAY_LD_LIBRARY_PATH`) as its run path, so it finds its own MPI inside a job that loads the application's
