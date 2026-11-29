@@ -118,7 +118,9 @@ must be built in the application's programming environment: each PrgEnv has its 
 `module swap` in between):
 
 ```bash
-# 1. the engine, under PrgEnv-gnu (modules as above), without the profiler
+# 1. the engine, under PrgEnv-gnu (modules as above), without the profiler; without Darshan, whose library
+#    the wrappers would link in and which looks for libmpi_gnu_* only in the job's LD_LIBRARY_PATH
+module unload darshan xalt
 cd ~/projects/vibeprof && rm -rf build
 cmake -S . -B build -DVIBEPROF_BUILD_PROFILER=OFF \
   -DCMAKE_C_COMPILER=cc -DCMAKE_CXX_COMPILER=CC \
@@ -143,7 +145,9 @@ time), and the application brings Cray MPICH's GPU support, so load `craype-acce
 otherwise be the system `g++`. The engine records the build environment's MPI and runtime library directories (`MPICH_DIR/lib`,
 the wrapper's `-L` directories, `CRAY_LD_LIBRARY_PATH`, the GCC runtime) as its run path, printed by CMake as
 `vibeprof-llm: run path ...`, so it finds its own MPI (`libmpi_gnu_*`) inside a job that loads the
-application's modules; `readelf -d build/vibeprof_llm | grep RPATH` shows it. Load those modules in the job script too, since the ranks inherit the job's environment
+application's modules; `readelf -d build/vibeprof_llm | grep RPATH` shows it. The build also writes that environment's `LD_LIBRARY_PATH` to
+`build/vibeprof_llm.env`; `vibeprof_report.py` puts it in front of the job's `LD_LIBRARY_PATH` for the LLM
+step only, which also covers libraries that carry their own run path. Load those modules in the job script too, since the ranks inherit the job's environment
 (`libcudart.so.13: cannot open shared object file` from the application means `cuda/13.0` is not loaded).
 
 **Model memory.** llama.cpp memory-maps the GGUF, so the ranks of a node share one copy of the weights in the
