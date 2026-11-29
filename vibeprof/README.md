@@ -154,6 +154,28 @@ Without a GPU, `tests/gpu_validate.sh sim` runs the same scenarios on the simula
 | `facts.txt`, `prompts.jsonl` | what the LLM sees |
 | `*.png` | static figures (`--png`) |
 
+### Relevant output files
+
+To review a run on a laptop, copy only these from `DIR/analysis/`:
+
+| File | Why |
+|---|---|
+| `report.html` | the report to open: one self-contained file (no network needed) with the interpretation and its validation, findings and all charts |
+| `report.md` | the same interpretation and summary as text, for notes or comparing runs |
+| `findings.json`, `metrics.json` | optional: the findings (`F#`) and numbers (`M#`) the text cites |
+| `facts.txt`, `llm-*.log` | optional: what the LLM was given and its log, if the text looks off |
+
+The rank profiles (`DIR/rank-*.json`, `DIR/run.json`) are needed only to rerun the analysis, which is best
+done where they are (`tools/vibeprof_report.py DIR ...`); `llm-*-in.jsonl` / `llm-*-out.jsonl` are intermediate.
+One copy (a single login, e.g. with MFA):
+
+```bash
+P=/path/on/cluster/vibeprof-<jobid>.<time>
+rsync -av --include='report.*' --include='findings.json' --include='metrics.json' --exclude='*' \
+  "user@login.host:$P/analysis/" ./vibeprof-run/
+# or: scp "user@login.host:$P/analysis/{report.html,report.md,findings.json,metrics.json}" ./vibeprof-run/
+```
+
 ### What the analysis separates
 
 - **MPI cost vs waiting.** Per MPI operation the time of the rank that spends least is taken as
