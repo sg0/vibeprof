@@ -157,7 +157,7 @@ def symbolize(ranks):
         offs = sorted(offs)
         labels = {}
         try:
-            res = subprocess.run(["addr2line", "-f", "-C", "-e", obj] + offs, capture_output=True, text=True, timeout=60)
+            res = subprocess.run(["addr2line", "-f", "-C", "-e", obj] + offs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
             lines = res.stdout.splitlines()
             for i, off in enumerate(offs):
                 fn = lines[2 * i] if 2 * i < len(lines) else "??"
@@ -586,7 +586,7 @@ def demangle(names):
     if not mangled:
         return out
     try:
-        res = subprocess.run(["c++filt"], input="\n".join(mangled), capture_output=True, text=True, timeout=60)
+        res = subprocess.run(["c++filt"], input="\n".join(mangled), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
         for a, b in zip(mangled, res.stdout.splitlines()):
             out[a] = b
     except (OSError, subprocess.SubprocessError):
