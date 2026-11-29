@@ -110,5 +110,8 @@ if (VIBEPROF_BUILD_LLM)
             message(STATUS "vibeprof-llm: run path ${_rps}")
         endif()
     endif()
+    # The build environment's library path, for running the engine from a job that loads other modules
+    # (vibeprof_report.py puts it in front of LD_LIBRARY_PATH for the LLM step only).
+    file(WRITE "${CMAKE_BINARY_DIR}/vibeprof_llm.env" "LD_LIBRARY_PATH=$ENV{LD_LIBRARY_PATH}\n")
     install(TARGETS vibeprof_llm RUNTIME DESTINATION bin)
 endif()

@@ -35,6 +35,25 @@ DEFAULT_LLM_BIN = os.path.normpath(os.path.join(HERE, "..", "..", "build", "vibe
 
 # ------------------------------------------------------------------------------------------------
 # LLM execution through vibeprof_llm
+def llm_env(llm_bin):
+    """Environment for the LLM step: the engine's build-time library path (vibeprof_llm.env, written by CMake
+    next to the binary) in front of the job's LD_LIBRARY_PATH, so an engine built under PrgEnv-gnu finds its
+    MPI in a job that loads the application's PrgEnv. The launcher passes the environment to the ranks."""
+    path = os.path.join(os.path.dirname(os.path.abspath(llm_bin)), "vibeprof_llm.env")
+    env = dict(os.environ)
+    try:
+        with open(path) as f:
+            for line in f:
+                k, sep, v = line.strip().partition("=")
+                if k == "LD_LIBRARY_PATH" and sep and v:
+                    cur = env.get("LD_LIBRARY_PATH", "")
+                    env[k] = v + (":" + cur if cur else "")
+                    print("vibeprof: LLM step uses the engine's build-time library path from %s" % path, flush=True)
+    except OSError:
+        pass
+    return env
+
+
 def run_llm(prompts, a, work, tag):
     """prompts: list of {"id", "messages", "max_tokens"}; returns {id: text}."""
     pin = os.path.join(work, "llm-%s-in.jsonl" % tag)
@@ -45,10 +64,11 @@ def run_llm(prompts, a, work, tag):
     cmd = shlex.split(a.launcher) + [a.llm_bin, "-m", a.model, "-p", pin, "-n", str(len(prompts)),
                                      "--chat", a.chat, "--temp", "0", "--osl-from-data", "--ignore-eos", "off",
                                      "-c", str(a.ctx), "--output", pout] + (["--model-stage", a.model_stage] if a.model_stage else []) + shlex.split(a.llm_args)
+    env = llm_env(a.llm_bin)
     print("vibeprof: running", " ".join(shlex.quote(c) for c in cmd), flush=True)
     log = os.path.join(work, "llm-%s.log" % tag)
     with open(log, "w") as lf:
-        rc = subprocess.call(cmd, stdout=lf, stderr=subprocess.STDOUT)
+        rc = subprocess.call(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
     if rc != 0 or not os.path.exists(pout):
         try:
             with open(log, errors="replace") as lf:
