@@ -140,9 +140,10 @@ With `craype-accel-nvidia80`, Darshan or XALT loaded, linking the profiler under
 `input file 'libvibeprof.so' is the same as output file`. The profiler has no GPU code (it loads CUPTI at run
 time), and the application brings Cray MPICH's GPU support, so load `craype-accel-nvidia80` again for the job.
 `-DVIBEPROF_BUILD_TESTS=OFF` skips the test programs, including `gpu_toy`, whose CUDA host compiler would
-otherwise be the system `g++`. The engine records the build environment's Cray PE library directories
-(`CRAY_LD_LIBRARY_PATH`) as its run path, so it finds its own MPI inside a job that loads the application's
-modules. Load those modules in the job script too, since the ranks inherit the job's environment
+otherwise be the system `g++`. The engine records the build environment's MPI and runtime library directories (`MPICH_DIR/lib`,
+the wrapper's `-L` directories, `CRAY_LD_LIBRARY_PATH`, the GCC runtime) as its run path, printed by CMake as
+`vibeprof-llm: run path ...`, so it finds its own MPI (`libmpi_gnu_*`) inside a job that loads the
+application's modules; `readelf -d build/vibeprof_llm | grep RPATH` shows it. Load those modules in the job script too, since the ranks inherit the job's environment
 (`libcudart.so.13: cannot open shared object file` from the application means `cuda/13.0` is not loaded).
 
 **Model memory.** llama.cpp memory-maps the GGUF, so the ranks of a node share one copy of the weights in the

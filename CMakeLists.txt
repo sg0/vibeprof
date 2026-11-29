@@ -18,6 +18,12 @@ if (VIBEPROF_BUILD_PROFILER)
     add_subdirectory(vibeprof)
 endif()
 
+if (DEFINED ENV{PE_ENV} OR DEFINED ENV{CRAYPE_VERSION})
+    set(_vibeprof_is_cray ON)
+else()
+    set(_vibeprof_is_cray OFF)
+endif()
+
 if (VIBEPROF_BUILD_LLM)
     find_package(MPI REQUIRED COMPONENTS CXX)
     find_package(Threads REQUIRED)
@@ -54,14 +60,55 @@ if (VIBEPROF_BUILD_LLM)
 
     add_executable(vibeprof_llm src/vibeprof_llm.cpp)
     target_link_libraries(vibeprof_llm PRIVATE llama-common llama ggml MPI::MPI_CXX Threads::Threads)
-    # HPE Cray PE: the wrappers link MPI and other PE libraries by name, without a run path, so the engine
-    # would pick up whatever the run-time modules put on LD_LIBRARY_PATH. Record the build environment's
-    # PE library directories (CRAY_LD_LIBRARY_PATH) as a run path, so an engine built under PrgEnv-gnu
-    # still finds its MPI (libmpi_gnu_*) inside a job that loads another PrgEnv for the application.
-    if (DEFINED ENV{CRAY_LD_LIBRARY_PATH})
-        string(REPLACE ":" ";" _pe_rpath "$ENV{CRAY_LD_LIBRARY_PATH}")
-        list(FILTER _pe_rpath EXCLUDE REGEX "^$")
-        set_target_properties(vibeprof_llm PROPERTIES BUILD_RPATH "${_pe_rpath}" INSTALL_RPATH "${_pe_rpath}")
+    # HPE Cray PE: the wrappers link MPI and other PE libraries by name, without a run path, so at run time
+    # the engine would take whatever the job's modules put on LD_LIBRARY_PATH. When the application uses
+    # another PrgEnv (e.g. PrgEnv-nvidia), its Cray MPICH directory has no libmpi_gnu_*. Record the build
+    # environment's library directories as the engine's run path (DT_RPATH, which also covers the MPI
+    # library's own dependencies): MPICH_DIR/lib, the -L directories the wrapper links with, the PE
+    # library path, and the compiler's runtime (libstdc++, libgomp) when it is not in the system directories.
+    option(VIBEPROF_LLM_RPATH "record the build environment's MPI and runtime library directories in vibeprof_llm"
+           ${_vibeprof_is_cray})
+    if (VIBEPROF_LLM_RPATH)
+        set(_rp "")
+        foreach (_d "$ENV{MPICH_DIR}" "$ENV{CRAY_MPICH_DIR}")
+            if (_d AND IS_DIRECTORY "${_d}/lib")
+                list(APPEND _rp "${_d}/lib")
+            endif()
+        endforeach()
+        if (DEFINED ENV{PE_ENV})
+            execute_process(COMMAND ${CMAKE_CXX_COMPILER} --cray-print-opts=libs
+                            OUTPUT_VARIABLE _libs ERROR_QUIET RESULT_VARIABLE _r OUTPUT_STRIP_TRAILING_WHITESPACE)
+            if (_r EQUAL 0)
+                string(REGEX MATCHALL "-L[^ ,]+" _ls "${_libs}")
+                foreach (_l ${_ls})
+                    string(SUBSTRING "${_l}" 2 -1 _d)
+                    if (IS_DIRECTORY "${_d}")
+                        list(APPEND _rp "${_d}")
+                    endif()
+                endforeach()
+            endif()
+        endif()
+        string(REPLACE ":" ";" _pe "$ENV{CRAY_LD_LIBRARY_PATH}")
+        list(APPEND _rp ${_pe})
+        foreach (_lib libstdc++.so.6 libgomp.so.1)
+            execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=${_lib}
+                            OUTPUT_VARIABLE _f ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+            if (IS_ABSOLUTE "${_f}" AND EXISTS "${_f}")
+                get_filename_component(_f "${_f}" REALPATH)
+                get_filename_component(_d "${_f}" DIRECTORY)
+                if (NOT _d MATCHES "^/(usr/)?lib(64)?(/x86_64-linux-gnu)?$")
+                    list(APPEND _rp "${_d}")
+                endif()
+            endif()
+        endforeach()
+        list(FILTER _rp EXCLUDE REGEX "^$")
+        list(REMOVE_DUPLICATES _rp)
+        if (_rp)
+            set_target_properties(vibeprof_llm PROPERTIES BUILD_RPATH "${_rp}" INSTALL_RPATH "${_rp}")
+            target_link_options(vibeprof_llm PRIVATE "LINKER:--disable-new-dtags")
+            string(REPLACE ";" ":" _rps "${_rp}")
+            message(STATUS "vibeprof-llm: run path ${_rps}")
+        endif()
     endif()
     install(TARGETS vibeprof_llm RUNTIME DESTINATION bin)
 endif()

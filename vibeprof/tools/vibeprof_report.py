@@ -50,7 +50,17 @@ def run_llm(prompts, a, work, tag):
     with open(log, "w") as lf:
         rc = subprocess.call(cmd, stdout=lf, stderr=subprocess.STDOUT)
     if rc != 0 or not os.path.exists(pout):
-        raise RuntimeError("LLM run failed (exit %d); see %s" % (rc, log))
+        try:
+            with open(log, errors="replace") as lf:
+                tail = [l.rstrip() for l in lf.readlines()[-8:] if l.strip()]
+        except OSError:
+            tail = []
+        hint = ""
+        if rc == 127:
+            hint = ("\n  exit 127: the launcher could not start %s or the loader could not find one of its shared "
+                    "libraries;\n  check with: ldd %s | grep 'not found'" % (a.llm_bin, a.llm_bin))
+        raise RuntimeError("LLM run failed (exit %d); see %s%s%s" % (
+            rc, log, "".join("\n  | " + l for l in tail), hint))
     out = {}
     with open(pout) as f:
         for line in f:
