@@ -15,8 +15,13 @@ Examples:
   vibeprof_report.py $PROFILE --brief --model m.gguf  # short LLM interpretation + suggestions
   vibeprof_report.py $PROFILE --model m.gguf --map-reduce --launcher "srun -n 4"
   vibeprof_report.py $PROFILE --brief --model hf:bartowski/Qwen2.5-7B-Instruct-GGUF/Qwen2.5-7B-Instruct-Q4_K_M.gguf
+
+GPU kernel metrics: when PROFILE/ncu/ holds Nsight Compute reports (vibeprof-srun --ncu), they are exported
+with `ncu --import` (--ncu-bin) and analyzed per kernel and per GPU; with MPI rank profiles in PROFILE as well,
+one report covers both, otherwise the report covers the GPU kernels only.
 """
 import argparse
+import glob
 import json
 import os
 import re
@@ -28,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vibeprof_analyze as LA  # noqa: E402
 import vibeprof_plot as LP  # noqa: E402
 import vibeprof_model  # noqa: E402
+import vibeprof_ncu as NC  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_LLM_BIN = os.path.normpath(os.path.join(HERE, "..", "..", "build", "vibeprof_llm"))
@@ -64,6 +70,14 @@ def run_llm(prompts, a, work, tag):
     cmd = shlex.split(a.launcher) + [a.llm_bin, "-m", a.model, "-p", pin, "-n", str(len(prompts)),
                                      "--chat", a.chat, "--temp", "0", "--osl-from-data", "--ignore-eos", "off",
                                      "-c", str(a.ctx), "--output", pout] + (["--model-stage", a.model_stage] if a.model_stage else []) + shlex.split(a.llm_args)
+    # the context must hold the longest prompt plus its answer (about 3.2 characters per token, with margin)
+    need = max(sum(len(m["content"]) for m in p["messages"]) / 3.2 + p["max_tokens"] for p in prompts) + 512
+    ctx = a.ctx
+    while ctx < need and ctx < 32768:
+        ctx *= 2
+    if ctx != a.ctx:
+        print("vibeprof: prompt needs about %d tokens; using a context of %d (--ctx)" % (need, ctx), flush=True)
+        cmd[cmd.index("-c") + 1] = str(ctx)
     env = llm_env(a.llm_bin)
     print("vibeprof: running", " ".join(shlex.quote(c) for c in cmd), flush=True)
     log = os.path.join(work, "llm-%s.log" % tag)
@@ -198,6 +212,8 @@ def main():
                     help="copy the model to node-local DIR (e.g. /local/scratch) once per node before loading "
                          "(env VIBEPROF_MODEL_STAGE)")
     ap.add_argument("--llm-args", default="", help="extra vibeprof_llm arguments, e.g. \"-ngl 99\"")
+    ap.add_argument("--ncu-bin", default=os.environ.get("VIBEPROF_NCU", "ncu"),
+                    help="ncu executable for exporting Nsight Compute reports in PROFILE/ncu (env VIBEPROF_NCU)")
     a = ap.parse_args()
     questions = list(a.ask)
     if a.ask_file:
@@ -211,19 +227,53 @@ def main():
               file=sys.stderr)
 
     out = a.out or os.path.join(a.profile_dir, "analysis")
+    has_mpi = bool(glob.glob(os.path.join(a.profile_dir, "rank-*.json")))
+    has_ncu = NC.has_ncu(a.profile_dir)
+    if not has_mpi and not has_ncu:
+        sys.exit("vibeprof: no rank profiles (rank-*.json) or Nsight Compute reports (ncu/*.ncu-rep) in %s" % a.profile_dir)
     os.makedirs(out, exist_ok=True)
-    run, ranks = LA.load(a.profile_dir)
-    A, M = LA.analyze(run, ranks)
-    F = LA.findings(A, M)
-    sheet = LA.facts_sheet(A, M, F)
-    brief = LA.brief_report(A, M, F)
+    launches, K = [], None
+    if has_ncu:
+        warn = NC.export(a.profile_dir, a.ncu_bin)
+        for x in warn:
+            print("vibeprof: " + x, file=sys.stderr)
+        launches, rules, nmeta = NC.load(a.profile_dir)
+        if not launches and not has_mpi:
+            sys.exit("vibeprof: no profiled kernel launches in %s" % NC.ncu_dir(a.profile_dir))
+    if has_mpi:
+        run, ranks = LA.load(a.profile_dir)
+        A, M = LA.analyze(run, ranks)
+        F = LA.findings(A, M)
+        if launches:
+            K = A["ncu"] = NC.analyze(launches, rules, M, nmeta)
+            K["warnings"] += warn
+            NC.findings(K, M, F)
+        sheet = LA.facts_sheet(A, M, F)
+        brief = LA.brief_report(A, M, F)
+        summary = LA.deterministic_report(A, M, F)
+    else:
+        meta = NC.run_meta(a.profile_dir)
+        M = LA.Metrics()
+        K = NC.analyze(launches, rules, M, nmeta)
+        K["warnings"] += warn
+        F = []
+        NC.findings(K, M, F)
+        A = NC.gpu_only_A(K, M, meta)
+        sheet = NC.facts_sheet(K, M, F, meta)
+        brief = NC.brief_report(K, M, F, meta)
+        summary = NC.deterministic_report(K, M, F, meta)
     w = lambda name, s: open(os.path.join(out, name), "w").write(s)
-    w("metrics.json", json.dumps(LA.to_json(A, M, F), indent=1))
+    w("metrics.json", json.dumps(LA.to_json(A, M, F) if has_mpi else {"metrics": M.items, "findings": F}, indent=1))
     w("findings.json", json.dumps(F, indent=1))
-    w("summary.md", LA.deterministic_report(A, M, F))
+    w("summary.md", summary)
     w("brief.md", brief)
     w("facts.txt", sheet + "\n")
-    print("vibeprof: %d ranks, %d phases, %d findings -> %s" % (A["n_ranks"], len(A["phases"]), len(F), out))
+    if has_mpi:
+        print("vibeprof: %d ranks, %d phases, %d findings%s -> %s" % (A["n_ranks"], len(A["phases"]), len(F),
+              " (with %d GPU kernels from Nsight Compute)" % len(K["kernels"]) if K else "", out))
+    else:
+        print("vibeprof: Nsight Compute: %d launches of %d kernels on %d GPU(s), %d findings -> %s" % (
+            K["launches"], len(K["kernels"]), len(K["gpus"]), len(F), out))
 
     llm = None
     if a.model:
@@ -234,7 +284,10 @@ def main():
             a.model = None
     if a.model:
         try:
-            if a.map_reduce and not a.brief:
+            if not has_mpi:
+                prompts = NC.build_prompts(sheet, brief=a.brief, questions=questions, max_tokens=a.max_tokens)
+                text = run_llm(prompts, a, out, "brief" if a.brief else "report")[prompts[0]["id"]]
+            elif a.map_reduce and not a.brief:
                 _, phase_prompts = LA.build_prompts(A, M, F, map_reduce=True, max_tokens=a.max_tokens)
                 notes = run_llm(phase_prompts, a, out, "phases") if phase_prompts else {}
                 note_txt = "\n".join("[%s]\n%s\n" % (k.split(":", 1)[1], v) for k, v in notes.items()) or "(none)"
@@ -269,7 +322,7 @@ def main():
         md += ["**Questions** (not answered: no LLM ran; pass --model):", ""] + \
               ["%d. %s" % (i, q) for i, q in enumerate(questions, 1)] + [""]
     md.append(brief if not llm else "")
-    md.append(LA.deterministic_report(A, M, F))
+    md.append(summary)
     w("report.md", "\n".join(md))
     LP.render_html(A, M, F, os.path.join(out, "report.html"), brief, llm)
     print("vibeprof: wrote", os.path.join(out, "report.md"))

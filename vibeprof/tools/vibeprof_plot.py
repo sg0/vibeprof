@@ -19,6 +19,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vibeprof_analyze as LA  # noqa: E402
+import vibeprof_ncu as NC  # noqa: E402
 
 MAX_RANK_AXIS = 128   # beyond this, rank-axis charts aggregate per node
 
@@ -110,7 +111,7 @@ def chart_data(A, M, F):
     flagged = [f.get("node") for f in F if f["category"] == "slow_node"]
     node_bars = [{"label": nm, "comp": A["node_comp"][k], "flagged": nm in flagged} for k, nm in enumerate(nodes)] if len(nodes) > 1 else []
 
-    finds = [{k: f.get(k) for k in ("id", "title", "text", "suggestion", "impact_pct", "info", "symptom", "category")} for f in F]
+    finds = [{k: f.get(k) for k in ("id", "title", "text", "suggestion", "impact_pct", "impact_note", "info", "symptom", "category")} for f in F]
     metrics = [{"id": m["id"], "label": m["label"], "value": LA.fmt(m["value"], m["unit"]),
                 "scope": m.get("phase") or m.get("op") or m.get("site") or m.get("node") or (("rank %s" % m["rank"]) if "rank" in m else "run")}
                for m in M.items]
@@ -118,7 +119,31 @@ def chart_data(A, M, F):
             "heat": {"rows": heat, "cols": cols, "axis": "node" if by_node else "rank"},
             "matrix": {"labels": cols, "values": mat, "axis": "node" if by_node else "rank"},
             "hists": hists, "trends": trends, "sites": sites, "nodes": node_bars, "findings": finds, "metrics": metrics,
-            "program": A["run"]["cmdline"] or A["run"]["exe"], "mpi_library": A["run"]["mpi_library"], "warnings": A["warnings"]}
+            "program": A["run"]["cmdline"] or A["run"]["exe"], "mpi_library": A["run"]["mpi_library"], "warnings": A["warnings"],
+            "ncu": NC.chart_data(A["ncu"]) if A.get("ncu") else None, "mpi": True,
+            "heading": "MPI and GPU kernel performance report" if A.get("ncu") else "MPI performance report"}
+
+
+def chart_data_gpu_only(A, M, F):
+    """Report data for a profile with Nsight Compute reports only (no MPI rank profiles)."""
+    K = A["ncu"]
+    g = lambda k: M.get(k)
+    tiles = [{"label": "Processes / GPUs profiled", "value": "%d / %d" % (g("ncu.processes")["value"], g("ncu.gpus")["value"]),
+              "id": g("ncu.gpus")["id"]},
+             {"label": "Kernel launches profiled", "value": LA.fmt(g("ncu.launches")["value"]), "id": g("ncu.launches")["id"]},
+             {"label": "Profiled kernel time", "value": LA.fmt(g("ncu.kernel_time")["value"], "s"), "id": g("ncu.kernel_time")["id"]}]
+    if K["kernels"] and "ids" in K["kernels"][0]:
+        k = K["kernels"][0]
+        tiles.append({"label": "Top kernel", "value": LA.fmt(k["share"], "%"), "id": k["ids"]["share"], "note": k["display"]})
+    top = next((f for f in F if not f.get("info")), None)
+    if top:
+        tiles.append({"label": "First issue", "value": top["id"], "id": top["id"], "note": top["title"]})
+    finds = [{k: f.get(k) for k in ("id", "title", "text", "suggestion", "impact_pct", "impact_note", "info", "symptom", "category")} for f in F]
+    metrics = [{"id": m["id"], "label": m["label"], "value": LA.fmt(m["value"], m["unit"]),
+                "scope": m.get("kernel") or (("rank %s GPU %s" % (m["rank"], m.get("device", ""))) if "rank" in m else "run")} for m in M.items]
+    return {"tiles": tiles, "findings": finds, "metrics": metrics, "program": A["run"]["cmdline"] or A["run"]["exe"] or "",
+            "mpi_library": "Nsight Compute " + ", ".join(K["devnames"]) if K["devnames"] else "Nsight Compute",
+            "warnings": K["warnings"], "ncu": NC.chart_data(K), "mpi": False, "heading": "GPU kernel report (Nsight Compute)"}
 
 
 def gpu_chart_data(A, M, by_node):
@@ -496,6 +521,7 @@ function render() {
   hideTip(); const Q = []; const draw = (f, ...a) => Q.push(() => f(...a));
   SEG[0][1] = D.gpu ? 'Computation (CPU work + CUDA calls)' : 'Computation';
   const main = document.getElementById('charts'); main.replaceChildren();
+  if (D.mpi === false) { if (D.ncu) renderNcu(main, draw); for (const q of Q) q(); return; }
 
   // phases
   let c = card(main, 'Where the time goes, by phase', 'Mean time per rank in each phase (exclusive of nested phases). Orange is the cost the fastest rank pays inside MPI; aqua is extra time ranks spend waiting for slower ones.');
@@ -560,7 +586,67 @@ function render() {
     draw(columns, bb, D.nodes.map(x => ({ label: x.label, value: x.comp, note: x.flagged ? 'flagged' : '', flagged: x.flagged, what: 'mean computation per rank' })),
       it => (D.nodes.some(x => x.flagged) && !it.flagged) ? css('--deemph') : css('--series-1'), fs, it => 'Node ' + it.label);
     table(c, [{ name: 'node' }, { name: 'computation per rank', num: 1 }, { name: 'flagged' }], D.nodes.map(x => [x.label, fs(x.comp), x.flagged ? 'slow node' : ''])); }
+  if (D.ncu) renderNcu(main, draw);
   for (const q of Q) q();
+}
+
+// ---------- GPU kernels from Nsight Compute ----------
+// two bars per row on a 0-100% scale (e.g. SM vs memory throughput), with a reference line
+function pairs(box, rows, a, b, ref) {
+  const W = Math.max(320, box.clientWidth), labelW = Math.min(300, Math.max(120, W * 0.34)), rowH = 34, bh = 11, padR = 54;
+  const H = rows.length * rowH + 26; const svg = el('svg', { viewBox: `0 0 ${W} ${H}`, height: H }, box);
+  const x0 = labelW, x1 = W - padR, sx = v => (Math.max(0, Math.min(100, v || 0)) / 100) * (x1 - x0);
+  for (const t of [0, 25, 50, 75, 100]) { const X = x0 + sx(t); el('line', { x1: X, x2: X, y1: 0, y2: H - 22, stroke: css('--grid'), 'stroke-width': 1 }, svg);
+    el('text', { x: X, y: H - 8, 'text-anchor': 'middle' }, svg).textContent = t + '%'; }
+  if (ref) { const X = x0 + sx(ref); el('line', { x1: X, x2: X, y1: 0, y2: H - 22, stroke: css('--axis'), 'stroke-width': 1, 'stroke-dasharray': '4 3' }, svg); }
+  rows.forEach((r, i) => { const y = i * rowH + 5;
+    const lab = el('text', { x: x0 - 8, y: y + bh + 3, 'text-anchor': 'end', class: 'lbl' }, svg);
+    lab.textContent = r.label.length > 46 ? r.label.slice(0, 45) + '…' : r.label;
+    [[a, 0], [b, 1]].forEach(([s, j]) => { const v = r[s[0]]; if (v == null) return; const yy = y + j * (bh + 2);
+      el('path', { d: barPath(x0, yy, Math.max(1, sx(v)), bh, true, true), fill: css(s[2]) }, svg);
+      el('text', { x: x0 + sx(v) + 5, y: yy + bh - 1, class: 'val' }, svg).textContent = fpct(v); });
+    const hit = el('rect', { x: x0, y: i * rowH, width: x1 - x0, height: rowH, fill: 'transparent' }, svg);
+    hover(hit, ev => showTip(ev, r.label, [a, b].filter(s => r[s[0]] != null).map(s => ({ color: css(s[2]), value: fpct(r[s[0]]), name: s[1] })).concat(r.extra || []))); });
+}
+const fpn = v => v == null ? 'n/a' : fpct(v);
+const fnum = v => v == null ? 'n/a' : (Math.abs(v) >= 100 ? fn(v) : (+v.toPrecision(3)).toString());
+function renderNcu(main, draw) {
+  const N = D.ncu, K = N.kernels;
+  let c = card(main, 'GPU kernels by profiled time (Nsight Compute)', 'Share of profiled kernel time per kernel, all profiled launches, ranks and GPUs. Kernels are replayed with locked clocks, so durations compare kernels with each other, not with the run\'s timing.');
+  if (!K.length) { h('p', 'empty', 'No kernel launches profiled.', c); return; }
+  let b = h('div', 'chart', null, c);
+  draw(hbars, b, K.map(k => ({ label: k.label, share: k.share, extra: [{ value: fn(k.launches), name: 'launches profiled' }, { value: fs(k.dur), name: 'mean duration' },
+    { value: k.bound || 'n/a', name: 'limited by' }, { value: k.stall || 'n/a', name: 'main stall reason' }] })), [['share', 'share of profiled kernel time', '--series-1']], fpct);
+  table(c, [{ name: 'kernel' }, { name: 'share', num: 1 }, { name: 'launches', num: 1 }, { name: 'mean duration', num: 1 }, { name: 'SM', num: 1 }, { name: 'memory', num: 1 },
+    { name: 'DRAM', num: 1 }, { name: 'occupancy (achieved / theoretical)', num: 1 }, { name: 'waves', num: 1 }, { name: 'registers', num: 1 }, { name: 'block', num: 1 },
+    { name: 'grid', num: 1 }, { name: 'limited by' }, { name: 'main stall' }],
+    K.map(k => [k.label, fpct(k.share), fn(k.launches), fs(k.dur), fpn(k.sm), fpn(k.mem), fpn(k.dram), fpn(k.occ_a) + ' / ' + fpn(k.occ_t), fnum(k.waves),
+      fnum(k.regs), fnum(k.block), fnum(k.grid), k.bound, k.stall]));
+  const two = h('div', 'grid2', null, main);
+  const SM = ['sm', 'SM (compute) throughput', '--series-1'], MEM = ['mem', 'memory throughput', '--series-2'];
+  c = card(two, 'Speed of light', 'Compute and memory throughput as % of the GPU\'s peak. Both below the dashed line (' + N.sol + '%): latency-bound; one above it: that unit limits the kernel.');
+  legend(c, [[SM[1], SM[2]], [MEM[1], MEM[2]]]); b = h('div', 'chart', null, c);
+  draw(pairs, b, K.map(k => ({ label: k.label, sm: k.sm, mem: k.mem, extra: [{ value: fpn(k.dram), name: 'DRAM bandwidth' }] })), SM, MEM, N.sol);
+  table(c, [{ name: 'kernel' }, { name: 'SM', num: 1 }, { name: 'memory', num: 1 }, { name: 'DRAM', num: 1 }], K.map(k => [k.label, fpn(k.sm), fpn(k.mem), fpn(k.dram)]));
+  const OA = ['occ_a', 'achieved occupancy', '--series-1'], OT = ['occ_t', 'theoretical occupancy', '--deemph'];
+  c = card(two, 'Occupancy', 'Active warps per SM as % of the maximum: what the launch configuration allows (gray) and what the kernel reached (blue).');
+  legend(c, [[OA[1], OA[2]], [OT[1], OT[2]]]); b = h('div', 'chart', null, c);
+  draw(pairs, b, K.map(k => ({ label: k.label, occ_a: k.occ_a, occ_t: k.occ_t, extra: [{ value: fnum(k.regs), name: 'registers per thread' }, { value: fnum(k.block), name: 'threads per block' }, { value: fnum(k.waves), name: 'waves' }] })), OA, OT, 0);
+  table(c, [{ name: 'kernel' }, { name: 'achieved', num: 1 }, { name: 'theoretical', num: 1 }, { name: 'registers', num: 1 }, { name: 'block', num: 1 }, { name: 'waves', num: 1 }],
+    K.map(k => [k.label, fpn(k.occ_a), fpn(k.occ_t), fnum(k.regs), fnum(k.block), fnum(k.waves)]));
+  const ST = K.filter(k => k.stalls.length).slice(0, 4);
+  if (ST.length) { c = card(main, 'Why warps stall', 'Warp cycles per issued instruction by stall reason, for the top kernels (long_scoreboard = waiting for global memory; barrier = __syncthreads; math_pipe_throttle = arithmetic units busy).');
+    const g2 = h('div', 'grid2', null, c);
+    for (const k of ST) { const w = h('div', null, null, g2); h('div', 'legend', k.label, w); const bb = h('div', 'chart', null, w);
+      draw(hbars, bb, k.stalls.map(([s, v]) => ({ label: s, v: v })), [['v', 'cycles per issued instruction', '--series-3']], v => (+v.toFixed(2)).toString()); }
+    table(c, [{ name: 'kernel' }, { name: 'stall reason' }, { name: 'cycles per issued instruction', num: 1 }], ST.flatMap(k => k.stalls.map(([s, v]) => [k.label, s, v.toFixed(2)]))); }
+  if (N.gpus.length > 1) { c = card(main, 'Profiled kernel time per GPU', 'Kernel time of the profiled launches on each GPU (rank · node · device). The launch count per process is capped, so compare the same kernels across GPUs in the findings rather than these totals.');
+    b = h('div', 'chart', null, c);
+    draw(columns, b, N.gpus.map(g => ({ label: g.short, full: g.label, value: g.time, what: 'profiled kernel time' })), () => css('--series-1'), fs, it => it.full);
+    table(c, [{ name: 'GPU' }, { name: 'model' }, { name: 'kernel time', num: 1 }, { name: 'launches', num: 1 }, { name: 'SM', num: 1 }, { name: 'memory', num: 1 }],
+      N.gpus.map(g => [g.label, g.name || '', fs(g.time), fn(g.launches), fpn(g.sm), fpn(g.mem)])); }
+  if (N.rules.length) { c = card(main, 'Nsight Compute guidance', 'Rule results reported by Nsight Compute itself for the top kernels.');
+    const ul = h('ul', null, null, c); for (const r of N.rules) { const li = h('li', null, null, ul); h('strong', null, r.kernel + ' · ' + r.rule + ': ', li); li.appendChild(document.createTextNode(r.text)); } }
 }
 
 // ---------- GPU section ----------
@@ -622,7 +708,7 @@ function renderStatic() {
   if (!D.findings.length) h('p', 'empty', 'No findings.', fl);
   for (const f of D.findings) { const d = h('div', 'finding', null, fl); d.id = f.id;
     const t = h('div', 't', null, d); h('span', 'badge', f.id, t); t.appendChild(document.createTextNode(f.title));
-    h('div', 'meta', f.info ? 'Informational' : (f.symptom ? 'Consequence · ' : '') + '≈' + f.impact_pct.toFixed(1) + '% of the run', d);
+    h('div', 'meta', f.info ? 'Informational' : (f.symptom ? 'Consequence · ' : '') + (f.impact_note ? f.impact_note.charAt(0).toUpperCase() + f.impact_note.slice(1) : '≈' + f.impact_pct.toFixed(1) + '% of the run'), d);
     h('div', null, f.text, d); if (f.suggestion) { const s = h('div', 'sugg', null, d); h('strong', null, 'Suggestion: ', s); s.appendChild(document.createTextNode(f.suggestion)); } }
   const mt = document.getElementById('metrics');
   const t = h('table', null, null, mt); const tr = h('tr', null, null, h('thead', null, null, t)); ['id', 'scope', 'metric', 'value'].forEach((x, i) => h('th', i === 3 ? 'num' : '', x, tr));
@@ -640,7 +726,7 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
 
 def render_html(A, M, F, out_path, brief_md, llm=None):
     """llm: optional dict {"text": markdown, "check": validation dict, "model": name}"""
-    data = chart_data(A, M, F)
+    data = chart_data(A, M, F) if A.get("mpi", True) else chart_data_gpu_only(A, M, F)
     ids = [m["id"] for m in M.items] + [f["id"] for f in F]
     blob = json.dumps(data).replace("</", "<\\/")
     title = "vibeprof report"
@@ -669,7 +755,7 @@ def render_html(A, M, F, out_path, brief_md, llm=None):
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>%s</title><style>%s</style></head>
 <body><div class="viz-root"><div class="wrap">
-<header><h1>MPI performance report</h1><div class="sub">%s</div><div class="sub">%s</div></header>
+<header><h1>%s</h1><div class="sub">%s</div><div class="sub">%s</div></header>
 <div class="toolbar"><button id="theme" type="button">Toggle light/dark</button></div>
 <div class="tiles" id="tiles"></div>
 %s
@@ -682,7 +768,7 @@ def render_html(A, M, F, out_path, brief_md, llm=None):
 <script type="application/json" id="data">%s</script>
 <script>%s</script>
 </body></html>
-""" % (title, CSS, prog, html.escape(data["mpi_library"]), report_html, warn, len(data["metrics"]), blob, JS)
+""" % (title, CSS, html.escape(data["heading"]), prog, html.escape(data["mpi_library"]), report_html, warn, len(data["metrics"]), blob, JS)
     with open(out_path, "w") as f:
         f.write(page)
     return out_path

@@ -595,6 +595,14 @@ def demangle(names):
 
 
 # ------------------------------------------------------------------------------------------------
+def impact_phrase(f):
+    """'impact ≈ 1.2 s per rank, 8.0% of wall' for run-level findings; GPU kernel findings (Nsight Compute) carry
+    their own wording relative to profiled kernel time."""
+    if f.get("basis") == "kernel":
+        return f["impact_note"]
+    return "impact ≈ %s per rank, %s of wall" % (fmt(f["impact_s"], "s"), fmt(f["impact_pct"], "%"))
+
+
 def ranks_on(members):
     return ("The only rank (%d)" % members[0]) if len(members) == 1 else ("All %d ranks" % len(members))
 
@@ -1077,12 +1085,19 @@ def facts_sheet(A, M, F, phase=None):
         if cl:
             out.append("COMMUNICATION PATTERN")
             out += ["  " + l for l in cl]
-    out.append("CANDIDATE FINDINGS (rule-based; impact = estimated seconds per rank)")
+    if phase is None and A.get("ncu"):
+        import vibeprof_ncu
+        out.append(vibeprof_ncu.facts_block(A["ncu"], M))
+    out.append("CANDIDATE FINDINGS (rule-based; impact = estimated seconds per rank" +
+               ("; GPU kernel findings: share of profiled kernel time)" if A.get("ncu") else ")"))
     for f in F:
         if phase and f.get("phase") not in (None, phase) and not str(f.get("phase", "")).startswith(phase + "/"):
             continue
+        if phase and f.get("basis") == "kernel":
+            continue
         out.append("  [%s] %s%s. %s Evidence: %s. Suggested next step: %s" % (
-            f["id"], f["title"], "" if f.get("info") else " (impact %s, %s of wall)" % (fmt(f["impact_s"], "s"), fmt(f["impact_pct"], "%")),
+            f["id"], f["title"], "" if f.get("info") else " (%s)" % (f["impact_note"] if f.get("basis") == "kernel" else
+                                                                 "impact %s, %s of wall" % (fmt(f["impact_s"], "s"), fmt(f["impact_pct"], "%"))),
             f["text"], ", ".join(f["evidence"]), f.get("suggestion", "")))
     return "\n".join(out)
 
@@ -1189,8 +1204,9 @@ def brief_report(A, M, F, top=3):
     if causes:
         main = causes[0]
         limit = ("communication" if mf >= 100 * TH["mpi_bound"] else "computation") if not causes else (main["title"] if re.match(r"[A-Z]{2}|[A-Z]\w*_", main["title"]) else main["title"][0].lower() + main["title"][1:])
-        verdict = ("%s ranks ran for %s, with %s of rank time inside MPI. The biggest opportunity: %s (about %s of the run)."
-                   % (g("run.ranks"), g("run.wall"), g("run.mpi_frac"), limit, fmt(main["impact_pct"], "%")))
+        verdict = ("%s ranks ran for %s, with %s of rank time inside MPI. The biggest opportunity: %s (%s)."
+                   % (g("run.ranks"), g("run.wall"), g("run.mpi_frac"), limit,
+                      main["impact_note"] if main.get("basis") == "kernel" else "about %s of the run" % fmt(main["impact_pct"], "%")))
         if symptoms and any(s.get("caused_by") for s in symptoms):
             waited = sum(s["impact_s"] for s in symptoms if s.get("caused_by"))
             src = sorted({c for s_ in symptoms for c in s_.get("caused_by", [])}, key=lambda x: int(x[1:]))
@@ -1205,7 +1221,8 @@ def brief_report(A, M, F, top=3):
         out.append("**Top issues:**")
         out.append("")
         for i, f in enumerate(items, 1):
-            out.append("%d. **%s** (%s, ≈%s of the run). %s" % (i, f["title"], f["id"], fmt(f["impact_pct"], "%"), f["text"]))
+            out.append("%d. **%s** (%s, %s). %s" % (i, f["title"], f["id"], f["impact_note"] if f.get("basis") == "kernel"
+                                                 else "≈%s of the run" % fmt(f["impact_pct"], "%"), f["text"]))
             out.append("   *Suggestion:* " + f["suggestion"])
         out.append("")
     if info:
@@ -1225,8 +1242,7 @@ def deterministic_report(A, M, F):
         if f.get("info"):
             out.append("- **%s** (%s): %s" % (f["title"], f["id"], f["text"]))
         else:
-            out.append("- **%s** (%s, impact ≈ %s per rank, %s of wall): %s" % (f["title"], f["id"], fmt(f["impact_s"], "s"),
-                                                                              fmt(f["impact_pct"], "%"), f["text"]))
+            out.append("- **%s** (%s, %s): %s" % (f["title"], f["id"], impact_phrase(f), f["text"]))
         if f.get("suggestion"):
             out.append("  *Suggestion:* " + f["suggestion"])
     out += ["", "## Phases", "", "| phase | share of wall | mean comp | max comp | imbalance | mean MPI | waiting | instances |",
@@ -1261,6 +1277,9 @@ def deterministic_report(A, M, F):
         out += ["", "| copy | host memory | by MPI | time per rank | bytes (all ranks) |", "|---|---|---|---:|---:|"]
         for e in G["copy_table"][:8]:
             out.append("| %s | %s | %s | %s | %s |" % (e["kind"], e["host"] or "-", "yes" if e["by_mpi"] else "", fmt(e["time"], "s"), fmt(e["bytes"], "B")))
+    if A.get("ncu"):
+        import vibeprof_ncu
+        out.append(vibeprof_ncu.report_md(A["ncu"], M).rstrip("\n"))
     if A["warnings"]:
         out += ["", "## Collector warnings", ""] + ["- " + w for w in A["warnings"]]
     return "\n".join(out) + "\n"

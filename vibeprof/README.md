@@ -142,6 +142,79 @@ tests/gpu_validate.sh real gpu-validate-real      # GPU_AWARE=1 adds the GPU-awa
 The script runs `gpu_toy` with injected problems and prints PASS/FAIL per scenario.
 Without a GPU, `tests/gpu_validate.sh sim` runs the same scenarios on the simulator.
 
+## GPU kernel metrics (NVIDIA Nsight Compute)
+
+The CUPTI measurement above says *when* GPUs are busy or idle. To see *why* a kernel is slow (compute,
+memory or latency bound, occupancy, launch configuration, warp stalls), run the same launch line under
+Nsight Compute with `--ncu`. It does not use the MPI collector; each selected rank runs under `ncu`
+through `scripts/vibeprof-ncu-wrap`, and the other ranks run normally:
+
+```bash
+# rank 0 only (default), up to 50 kernel launches
+scripts/vibeprof-srun --ncu --brief --model ~/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf -- \
+  mpiexec -n 32 --ppn 1 --depth=8 --cpu-bind depth ./tric -b -f graph.bin
+# one rank per node, only the triangle-counting kernels, after 10 warm-up launches
+scripts/vibeprof-srun --ncu-ranks local0 --ncu-kernels 'tric|count' --ncu-skip 10 -- mpiexec -n 32 --ppn 1 ./tric ...
+# a single process driving several GPUs (no MPI launcher)
+scripts/vibeprof-srun --ncu --ncu-count 100 -- ./app args
+```
+
+| Option | Meaning |
+|---|---|
+| `--ncu-ranks SPEC` | `0` (default), `all`, `localK` (local rank K on every node) or a list such as `0,4,8-11` |
+| `--ncu-set NAME` | ncu section set: `detailed` (default), `basic` (cheaper) or `full` |
+| `--ncu-kernels REGEX` | only kernels whose name matches |
+| `--ncu-count N`, `--ncu-skip N` | profile at most N launches per process (default 50; 0 = all), after skipping N |
+| `--ncu-lockstep` | launch and replay kernels in lockstep across the profiled processes (see below) |
+| `--ncu-args STR` | extra ncu options, e.g. `"--section Nvlink_Tables"` (see `ncu --list-sections`) |
+| `--ncu-bin PATH` | ncu executable (default `$VIBEPROF_NCU`, else `ncu` on `PATH`) |
+
+Reports go to `DIR/ncu/rank-NNNNNN.ncu-rep` (one per profiled process; open them in the Nsight Compute GUI for
+source-level detail), with ncu's log next to each. The report step exports them with `ncu --import ... --csv`
+(also `tools/vibeprof_report.py DIR --ncu-bin PATH`, or `tools/vibeprof_ncu.py DIR` for a text summary) and
+merges all ranks and GPUs: per kernel (share of profiled kernel time, duration, SM and memory throughput
+as % of peak, DRAM bandwidth, achieved and theoretical occupancy, registers, block and grid size, waves,
+warp stall reasons, global-load coalescing) and per GPU (rank, node, device, so one process driving several
+GPUs is split by device). Findings:
+
+| Finding | Meaning | Typical fix |
+|---|---|---|
+| latency-bound | SM and memory throughput both below 60% of peak | more parallelism per SM, hide latency (occupancy, ILP), fix the main stall reason |
+| memory-bound / compute-bound | one unit above 60% and ahead of the other | fewer bytes (tiling, reuse, fusion) / Tensor Cores, less arithmetic |
+| does not fill the GPU | fewer than one wave of blocks | more, smaller blocks; batch launches; concurrent streams |
+| occupancy capped | a launch limit (registers, shared memory, blocks per SM) caps warps per SM | `__launch_bounds__`, less shared memory, other block size |
+| achieved occupancy well below theoretical | uneven warps or a partial last wave | balance work per block, grid size |
+| scattered global loads | many 32-byte sectors per load request | coalesced layout (SoA), sorted indirect accesses |
+| slower on one GPU | the same kernel takes longer on one GPU | uneven work, or more remote (peer/host) memory, NVLink path |
+| many very short kernels | kernels under 10 µs take a large share | fusion, CUDA graphs |
+
+Nsight Compute's own rule results for the top kernels are shown as well. With `--brief --model`, the LLM gets
+these metrics and findings (cited by id and validated as for MPI data) and answers `--ask` questions about them.
+Use `-o DIR` of an earlier MPI run to put the Nsight Compute reports into the same profile: the report then
+covers both, with the GPU kernel findings marked as shares of profiled kernel time.
+
+**Multi-GPU and multi-process cases.**
+
+- **Several processes per node, or one process with several GPUs:** each profiled process gets its own report.
+  Kernels are attributed to their GPU.
+- **Kernels that wait for each other across processes:** this covers NCCL and NVSHMEM kernels, and kernels
+  that spin on flags in CUDA IPC/VMM peer memory written by another process's kernel. Under ncu's default
+  multi-pass replay these can hang. `--ncu-lockstep` adds
+  `--communicator tcp --communicator-tcp-num-peers N --communicator-tcp-hostname <first node> --lockstep-kernel-launch`.
+  N is counted from `--ncu-ranks` (`--ncu-peers` overrides it), and the first node of the job is the server,
+  so the profiled ranks must include one on that node.
+- **Kernels with side effects on memory that replay does not restore:** for example, atomics into a peer GPU's
+  buffer. Replaying such kernels can change the application's results. Use `--ncu-args "--replay-mode application"`,
+  which needs a deterministic run, or profile those kernels separately.
+
+**Cost.** Each profiled kernel runs many times (once per group of metrics), with caches flushed and clocks locked
+(`--clock-control base` by default in ncu). Profiled kernels are serialized, and other ranks wait for the profiled
+ones at their next synchronization. Durations therefore compare kernels with each other, not with production
+timing; use the CUPTI measurement (plain `vibeprof-srun`) for that. To keep the cost bounded, profile few
+ranks, a kernel filter and a capped launch count, and start with `--ncu-set basic` for long kernels. If ncu
+reports `ERR_NVGPUCTRPERM`, the system does not let users read GPU performance counters. `vibeprof-srun`
+says so, and the site has to allow it.
+
 ## Outputs (`DIR/analysis/`)
 
 | File | Content |
@@ -153,6 +226,9 @@ Without a GPU, `tests/gpu_validate.sh sim` runs the same scenarios on the simula
 | `metrics.json`, `findings.json` | every number with its id (`M#`), findings (`F#`) with evidence ids |
 | `facts.txt`, `prompts.jsonl` | what the LLM sees |
 | `*.png` | static figures (`--png`) |
+
+With `--ncu`, `DIR/ncu/` also holds the `.ncu-rep` reports, their CSV exports and ncu's logs, and the report
+adds the GPU kernel section (kernels by time, speed of light, occupancy, warp stalls, time per GPU).
 
 ### Relevant output files
 
@@ -166,7 +242,8 @@ To review a run on a laptop, copy only these from `DIR/analysis/`:
 | `facts.txt`, `llm-*.log` | optional: what the LLM was given and its log, if the text looks off |
 
 The rank profiles (`DIR/rank-*.json`, `DIR/run.json`) are needed only to rerun the analysis, which is best
-done where they are (`tools/vibeprof_report.py DIR ...`); `llm-*-in.jsonl` / `llm-*-out.jsonl` are intermediate.
+done where they are (`tools/vibeprof_report.py DIR ...`); `llm-*-in.jsonl` / `llm-*-out.jsonl` are intermediate. With `--ncu`, also copy
+`DIR/ncu/rank-*.ncu-rep` if you want to open the kernels in the Nsight Compute GUI (they can be large).
 One copy (a single login, e.g. with MFA):
 
 ```bash
@@ -271,6 +348,8 @@ also pays for the measurement:
 - **Memory:** per-rank tables per (phase, operation, call site), up to `VIBEPROF_MAX_INSTANCES` phase
   instances, and the CUPTI buffers.
 - **I/O:** each rank writes one JSON file at `MPI_Finalize`, after the application's own work.
+- **Nsight Compute (`--ncu`):** a separate, much more intrusive mode: kernels are replayed and serialized
+  (see "Cost" under GPU kernel metrics). Use it for per-kernel diagnosis, not for timing.
 - **After the run:** the analysis and the optional LLM step (including `--model-stage`) start once the
   application has exited. They do not compete with it, but they use job time and the first node's GPUs.
 

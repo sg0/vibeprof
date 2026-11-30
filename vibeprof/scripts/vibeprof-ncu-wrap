@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# vibeprof-ncu-wrap - run this MPI rank under NVIDIA Nsight Compute (ncu) if it is selected, else run it as is.
+# Started by `vibeprof-srun --ncu` in place of the application:
+#
+#   <launcher> [launcher args] vibeprof-ncu-wrap NCU_DIR <app> [app args]
+#
+# NCU_DIR/wrap.conf (written by vibeprof-srun) holds KEY=VALUE settings, a line "--", then one ncu option per line.
+# The rank comes from the launcher's environment (PMI_RANK, PALS_RANKID, SLURM_PROCID, OMPI_COMM_WORLD_RANK, ...);
+# a process started without a launcher is rank 0. Reports: NCU_DIR/rank-NNNNNN.ncu-rep, logs NCU_DIR/rank-NNNNNN.log.
+set -u
+dir="$1"; shift
+conf="$dir/wrap.conf"
+[[ -r "$conf" ]] || { echo "vibeprof-ncu-wrap: cannot read $conf" >&2; exec "$@"; }
+
+first() { local v; for v in "$@"; do if [[ -n "${!v:-}" ]]; then echo "${!v}"; return; fi; done; }
+rank="$(first PMI_RANK PALS_RANKID SLURM_PROCID OMPI_COMM_WORLD_RANK PMIX_RANK MV2_COMM_WORLD_RANK)"; rank="${rank:-0}"
+lrank="$(first PALS_LOCAL_RANKID SLURM_LOCALID OMPI_COMM_WORLD_LOCAL_RANK MPI_LOCALRANKID MV2_COMM_WORLD_LOCAL_RANK PMI_LOCAL_RANK)"; lrank="${lrank:-0}"
+size="$(first PMI_SIZE SLURM_NTASKS OMPI_COMM_WORLD_SIZE PMIX_SIZE MV2_COMM_WORLD_SIZE)"; size="${size:-1}"
+
+NCU=ncu RANKS=0 LOCKSTEP=0 PEERS=auto NODES=1 LOGFILE=0
+args=(); in_args=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+  if [[ $in_args -eq 1 ]]; then args+=("$line"); continue; fi
+  [[ "$line" == "--" ]] && { in_args=1; continue; }
+  case "$line" in
+    NCU=*) NCU="${line#*=}" ;; RANKS=*) RANKS="${line#*=}" ;; LOCKSTEP=*) LOCKSTEP="${line#*=}" ;;
+    PEERS=*) PEERS="${line#*=}" ;; NODES=*) NODES="${line#*=}" ;; LOGFILE=*) LOGFILE="${line#*=}" ;;
+  esac
+done < "$conf"
+
+# RANKS: all | localK (local rank K on every node) | comma list of ranks and ranges, e.g. 0,4,8-11
+selected() {
+  local spec="$1" item lo hi
+  [[ "$spec" == all ]] && return 0
+  if [[ "$spec" =~ ^local([0-9]+)$ ]]; then [[ "$lrank" -eq "${BASH_REMATCH[1]}" ]]; return; fi
+  IFS=, read -r -a items <<< "$spec"
+  for item in "${items[@]}"; do
+    if [[ "$item" =~ ^([0-9]+)-([0-9]+)$ ]]; then lo="${BASH_REMATCH[1]}"; hi="${BASH_REMATCH[2]}"
+      (( rank >= lo && rank <= hi )) && return 0
+    elif [[ "$item" =~ ^[0-9]+$ ]] && (( rank == item )); then return 0; fi
+  done
+  return 1
+}
+count_selected() {
+  local spec="$1" n=0 r
+  [[ "$spec" == all ]] && { echo "$size"; return; }
+  [[ "$spec" =~ ^local[0-9]+$ ]] && { echo "$NODES"; return; }
+  for (( r = 0; r < size; r++ )); do rank="$r" selected "$spec" && n=$((n + 1)); done
+  echo "$n"
+}
+
+if ! selected "$RANKS"; then exec "$@"; fi
+
+name="$(printf 'rank-%06d' "$rank")"
+extra=(-f -o "$dir/$name")
+[[ "$LOGFILE" == 1 ]] && extra+=(--log-file "$dir/$name.log")
+if [[ "$LOCKSTEP" == 1 ]]; then
+  peers="$PEERS"; [[ "$peers" == auto ]] && peers="$(count_selected "$RANKS")"
+  # the peer-count option is spelled differently across ncu versions; vibeprof-srun put the right one first
+  for (( i = 0; i < ${#args[@]}; i++ )); do [[ "${args[$i]}" == "@PEERS@" ]] && args[$i]="$peers"; done
+fi
+exec "$NCU" "${args[@]}" "${extra[@]}" "$@"

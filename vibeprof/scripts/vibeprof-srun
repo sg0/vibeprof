@@ -4,6 +4,7 @@
 #   vibeprof-srun [options] -- srun   -N 4 -n 128 ./app args...
 #   vibeprof-srun [options] -- mpirun -np 8 ./app args...
 #   vibeprof-srun [options] -- mpiexec -n 64 --ppn 4 ./app args...     (HPE Cray PALS, e.g. ALCF Polaris)
+#   vibeprof-srun --ncu [ncu options] [options] -- <launcher> ... ./app args...   (GPU kernel metrics)
 #
 # The collector is injected with LD_PRELOAD through the launcher's own environment option
 # (srun --export, Open MPI -x, Cray PALS --env, MPICH/Hydra -genv), so the launcher process itself
@@ -31,6 +32,23 @@
 #   --kokkos             Kokkos applications: set KOKKOS_TOOLS_LIBS so Kokkos profile regions become
 #                        phases and Kokkos kernel labels name the GPU kernels
 #   -h, --help
+#
+# GPU kernel metrics with NVIDIA Nsight Compute (instead of the MPI collector; the same launch line):
+#   --ncu                run the selected ranks under ncu; reports go to DIR/ncu/rank-NNNNNN.ncu-rep and the
+#                        report (and the LLM, with --model) interprets per-kernel metrics. Use -o DIR of an
+#                        earlier MPI profile to get one report with both.
+#   --ncu-ranks SPEC     ranks to profile: 0 (default), all, localK (local rank K on every node), or a list
+#                        such as 0,4,8-11; the other ranks run normally
+#   --ncu-set NAME       ncu section set (default: detailed; basic is cheaper, full collects everything)
+#   --ncu-kernels REGEX  only kernels whose name matches (ncu -k regex:REGEX)
+#   --ncu-count N        profile at most N kernel launches per process (default 50; 0 = all)
+#   --ncu-skip N         skip the first N matching launches (warm-up)
+#   --ncu-lockstep       launch and replay kernels in lockstep across the profiled processes (ncu
+#                        --communicator tcp --lockstep-kernel-launch): needed when kernels on different
+#                        processes wait for each other (NCCL/NVSHMEM, flags in CUDA IPC/VMM peer memory)
+#   --ncu-peers N        processes taking part in lockstep (default: counted from --ncu-ranks)
+#   --ncu-args STR       extra ncu options, e.g. "--section Nvlink_Tables --replay-mode application"
+#   --ncu-bin PATH       ncu executable (default: $VIBEPROF_NCU, else ncu on PATH)
 #
 # Environment passed through to the ranks: VIBEPROF=0 (disable), VIBEPROF_MAX_INSTANCES,
 # VIBEPROF_CUPTI_LIB / VIBEPROF_CUDA_LIB (library locations), VIBEPROF_GPU_API=0,
@@ -60,6 +78,8 @@ vibeprof_build() {
 }
 lib="${VIBEPROF_LIB:-}"
 out=""; report=1; rargs=(); llm_launcher="${VIBEPROF_LLM_LAUNCHER:-}"; extra=""; gpu=""; kokkos=0
+ncu=0; ncu_ranks=0; ncu_set=detailed; ncu_kernels=""; ncu_count=50; ncu_skip=0; ncu_lockstep=0; ncu_peers=auto; ncu_args=""
+ncu_bin="${VIBEPROF_NCU:-}"
 
 usage() { sed -n '2,/^set -e/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit "${1:-0}"; }
 
@@ -77,17 +97,30 @@ while [[ $# -gt 0 ]]; do
     --report-args)   extra="$2"; shift 2 ;;
     --gpu)           gpu="$2"; shift 2 ;;
     --kokkos)        kokkos=1; shift ;;
+    --ncu)           ncu=1; shift ;;
+    --ncu-ranks)     ncu=1; ncu_ranks="$2"; shift 2 ;;
+    --ncu-set)       ncu=1; ncu_set="$2"; shift 2 ;;
+    --ncu-kernels)   ncu=1; ncu_kernels="$2"; shift 2 ;;
+    --ncu-count)     ncu=1; ncu_count="$2"; shift 2 ;;
+    --ncu-skip)      ncu=1; ncu_skip="$2"; shift 2 ;;
+    --ncu-lockstep)  ncu=1; ncu_lockstep=1; shift ;;
+    --ncu-peers)     ncu=1; ncu_peers="$2"; shift 2 ;;
+    --ncu-args)      ncu=1; ncu_args="$2"; shift 2 ;;
+    --ncu-bin)       ncu=1; ncu_bin="$2"; shift 2 ;;
     -h|--help)       usage 0 ;;
     --)              shift; break ;;
     *)               echo "vibeprof-srun: unknown option $1 (did you forget '--' before the launcher?)" >&2; usage 2 ;;
   esac
 done
-[[ -n "$lib" ]] || lib="$(vibeprof_build "$root")/libvibeprof.so"
-[[ $# -ge 2 ]] || { echo "vibeprof-srun: expected '-- <launcher> [launcher args] <app> [app args]'" >&2; usage 2; }
+[[ $# -ge 1 ]] || { echo "vibeprof-srun: expected '-- <launcher> [launcher args] <app> [app args]'" >&2; usage 2; }
+[[ $ncu -eq 1 || $# -ge 2 ]] || { echo "vibeprof-srun: expected '-- <launcher> [launcher args] <app> [app args]'" >&2; usage 2; }
 # --lib may be a colon-separated preload list, e.g. "libvibeperturb.so:libvibeprof.so" (fault injection)
-abs=()
-IFS=: read -r -a parts <<< "$lib"
-for p in "${parts[@]}"; do
+abs=(); parts=()
+if [[ $ncu -eq 0 ]]; then
+  [[ -n "$lib" ]] || lib="$(vibeprof_build "$root")/libvibeprof.so"
+  IFS=: read -r -a parts <<< "$lib"
+fi
+for p in "${parts[@]+"${parts[@]}"}"; do
   [[ -f "$p" ]] || { echo "vibeprof-srun: library not found: $p" >&2
                      echo "  build it (the top-level build includes the profiler; add -DVIBEPROF_BUILD_LLM=OFF" >&2
                      echo "  to skip the llama.cpp engine):" >&2
@@ -95,7 +128,7 @@ for p in "${parts[@]}"; do
                      echo "  or set VIBEPROF_LIB to a built libvibeprof.so" >&2; exit 2; }
   abs+=("$(cd "$(dirname "$p")" && pwd)/$(basename "$p")")
 done
-lib="$(IFS=:; echo "${abs[*]}")"
+lib="$(IFS=:; echo "${abs[*]+"${abs[*]}"}")"
 
 if [[ -z "$out" ]]; then
   if [[ -n "${SLURM_JOB_ID:-}" ]]; then out="vibeprof-${SLURM_JOB_ID}.$(date +%H%M%S)"
@@ -103,12 +136,12 @@ if [[ -z "$out" ]]; then
   else out="vibeprof-$(date +%Y%m%d-%H%M%S)-$$"; fi
 fi
 mkdir -p "$out"; out="$(cd "$out" && pwd)"
-rm -f "$out/started"
+[[ $ncu -eq 1 ]] || rm -f "$out/started"
 
 # variables for the ranks: the preload, the profile directory, and the vibeprof settings in effect
 vars=("LD_PRELOAD=$lib" "VIBEPROF_DIR=$out")
 [[ -n "$gpu" ]] && vars+=("VIBEPROF_GPU=$gpu")
-[[ $kokkos -eq 1 ]] && vars+=("KOKKOS_TOOLS_LIBS=${abs[${#abs[@]}-1]}")
+[[ $kokkos -eq 1 && $ncu -eq 0 ]] && vars+=("KOKKOS_TOOLS_LIBS=${abs[${#abs[@]}-1]}")
 for v in VIBEPROF VIBEPROF_MAX_INSTANCES VIBEPROF_CUPTI_LIB VIBEPROF_CUDA_LIB VIBEPROF_GPU_API VIBEPROF_KOKKOS_KERNELS VIBEPROF_FAKE_PPN; do
   [[ -n "${!v:-}" ]] && vars+=("$v=${!v}")
 done
@@ -131,6 +164,93 @@ launcher_style() {
   else echo hydra; fi
 }
 style="${VIBEPROF_LAUNCHER_STYLE:-$(launcher_style)}"
+
+# ---- Nsight Compute mode: the launcher line is unchanged except that each rank starts through
+# vibeprof-ncu-wrap, which runs the selected ranks under ncu (no LD_PRELOAD collector in this mode)
+if [[ $ncu -eq 1 ]]; then
+  [[ -n "$ncu_bin" ]] || ncu_bin="$(command -v ncu || true)"
+  [[ -n "$ncu_bin" && -x "$(command -v "$ncu_bin" 2>/dev/null || echo "$ncu_bin")" ]] || {
+    echo "vibeprof-srun: ncu not found; load the CUDA or NVIDIA HPC SDK module, or pass --ncu-bin PATH" >&2; exit 2; }
+  ncu_bin="$(command -v "$ncu_bin" 2>/dev/null || echo "$ncu_bin")"
+  [[ "$ncu_ranks" =~ ^(all|local[0-9]+|[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*)$ ]] || {
+    echo "vibeprof-srun: --ncu-ranks must be all, localK or a list like 0,4,8-11 (got '$ncu_ranks')" >&2; exit 2; }
+  nhelp="$("$ncu_bin" --help 2>&1 || true)"
+  has_opt() { grep -q -- "$1" <<< "$nhelp"; }
+  nopts=()
+  [[ -n "$ncu_set" ]] && nopts+=(--set "$ncu_set")
+  [[ "$ncu_count" != 0 ]] && nopts+=(--launch-count "$ncu_count")
+  [[ "$ncu_skip" != 0 ]] && nopts+=(--launch-skip "$ncu_skip")
+  [[ -n "$ncu_kernels" ]] && nopts+=(--kernel-name "regex:$ncu_kernels")
+  nodes=1; head_host="$(hostname)"
+  if [[ -n "${PBS_NODEFILE:-}" && -r "${PBS_NODEFILE:-}" ]]; then
+    head_host="$(head -1 "$PBS_NODEFILE")"; nodes="$(sort -u "$PBS_NODEFILE" | wc -l | tr -d ' ')"
+  elif [[ -n "${SLURM_JOB_NODELIST:-}" ]] && command -v scontrol > /dev/null; then
+    head_host="$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)"; nodes="${SLURM_JOB_NUM_NODES:-${SLURM_NNODES:-1}}"
+  fi
+  if [[ $ncu_lockstep -eq 1 ]]; then
+    has_opt --lockstep-kernel-launch || { echo "vibeprof-srun: this ncu ($ncu_bin) has no --lockstep-kernel-launch; use a newer Nsight Compute" >&2; exit 2; }
+    peers_opt=--communicator-num-peers; has_opt --communicator-tcp-num-peers && peers_opt=--communicator-tcp-num-peers
+    nopts+=(--communicator tcp "$peers_opt" @PEERS@ --communicator-tcp-hostname "$head_host" --lockstep-kernel-launch)
+  fi
+  if [[ -n "$ncu_args" ]]; then read -r -a ua <<< "$ncu_args"; nopts+=("${ua[@]}"); fi
+  mkdir -p "$out/ncu"
+  rm -f "$out"/ncu/rank-*.ncu-rep "$out"/ncu/rank-*.raw.csv "$out"/ncu/rank-*.rules.csv "$out"/ncu/rank-*.log
+  { echo "NCU=$ncu_bin"; echo "RANKS=$ncu_ranks"; echo "LOCKSTEP=$ncu_lockstep"; echo "PEERS=$ncu_peers"; echo "NODES=$nodes"
+    if has_opt --log-file; then echo "LOGFILE=1"; else echo "LOGFILE=0"; fi
+    echo "--"; for o in "${nopts[@]}"; do echo "$o"; done; } > "$out/ncu/wrap.conf"
+  python3 -c 'import json, sys; json.dump({"cmdline": " ".join(sys.argv[5:]), "ranks": sys.argv[2], "ncu_options": sys.argv[3],
+    "ncu_version": sys.argv[4]}, open(sys.argv[1], "w"), indent=1)' "$out/ncu/run.json" "$ncu_ranks" "${nopts[*]}"     "$("$ncu_bin" --version 2>/dev/null | tail -1 || true)" "$launcher" "$@"
+  wrap="$here/vibeprof-ncu-wrap"
+  # the application: the first launcher argument that is an executable file or a command on PATH
+  appi=-1; i=0
+  for a in "$@"; do
+    if [[ "$a" != -* && "$a" != *=* ]]; then
+      if [[ "$a" == */* ]]; then [[ -f "$a" && -x "$a" ]] && { appi=$i; break; }
+      else c="$(command -v "$a" 2>/dev/null || true)"; [[ "$c" == /* && -f "$c" && -x "$c" ]] && { appi=$i; break; }; fi
+    fi
+    i=$((i + 1))
+  done
+  if [[ "$style" == env ]]; then
+    cmd=("$wrap" "$out/ncu" "$launcher" "$@")
+  elif [[ $appi -lt 0 ]]; then
+    echo "vibeprof-srun: could not find the application among the launcher arguments: $*" >&2
+    echo "  (it must be an executable file path or a command on PATH)" >&2; exit 2
+  else
+    pre=("${@:1:$appi}"); post=("${@:$((appi + 1))}")
+    cmd=("$launcher" "${pre[@]+"${pre[@]}"}" "$wrap" "$out/ncu" "${post[@]}")
+  fi
+  echo "vibeprof-srun: Nsight Compute on rank(s) $ncu_ranks -> $out/ncu ($style launcher): ncu ${nopts[*]}" >&2
+  set +e
+  "${cmd[@]}"
+  rc=$?
+  set -e
+  [[ $rc -eq 0 ]] || echo "vibeprof-srun: application exited with status $rc" >&2
+  if ! compgen -G "$out/ncu/rank-*.ncu-rep" > /dev/null; then
+    echo "vibeprof-srun: no Nsight Compute reports in $out/ncu" >&2
+    for lg in "$out"/ncu/rank-*.log; do [[ -f "$lg" ]] && { echo "  $(basename "$lg"):" >&2; tail -5 "$lg" | sed 's/^/    | /' >&2; }; done
+    if cat "$out"/ncu/rank-*.log 2>/dev/null | grep -q ERR_NVGPUCTRPERM; then
+      echo "  ERR_NVGPUCTRPERM: this system does not let users read the GPU performance counters; ask the site" >&2
+      echo "  (NVreg_RestrictProfilingToAdminUsers=0) or run where profiling is allowed" >&2
+    else
+      echo "  Check that the selected ranks launch kernels (--ncu-ranks), that --ncu-kernels matches their names," >&2
+      echo "  and that --ncu-skip is below the number of launches. Command was:" >&2
+      echo "    ${cmd[*]}" >&2
+    fi
+    exit $(( rc ? rc : 3 ))
+  fi
+  echo "vibeprof-srun: $(ls "$out"/ncu/rank-*.ncu-rep | wc -l | tr -d ' ') Nsight Compute report(s) in $out/ncu" >&2
+  if [[ $report -eq 1 ]]; then
+    if [[ -z "$llm_launcher" ]]; then
+      if [[ -n "${SLURM_JOB_ID:-}" ]]; then llm_launcher="srun -n 2 --overlap"
+      elif [[ "$style" == pals ]]; then llm_launcher="$launcher -n 2 --ppn 2"
+      else llm_launcher="mpirun -np 2"; fi
+    fi
+    # shellcheck disable=SC2086
+    python3 "$root/tools/vibeprof_report.py" "$out" --ncu-bin "$ncu_bin" --launcher "$llm_launcher" "${rargs[@]+"${rargs[@]}"}" $extra
+  fi
+  exit $rc
+fi
+
 case "$style" in
   srun)    exp="ALL"; for kv in "${vars[@]}"; do exp+=",$kv"; done
            cmd=("$launcher" "--export=$exp" "$@") ;;
@@ -204,6 +324,6 @@ if [[ $report -eq 1 ]]; then
     else llm_launcher="mpirun -np 2"; fi
   fi
   # shellcheck disable=SC2086
-  python3 "$root/tools/vibeprof_report.py" "$out" --launcher "$llm_launcher" "${rargs[@]}" $extra
+  python3 "$root/tools/vibeprof_report.py" "$out" --launcher "$llm_launcher" "${rargs[@]+"${rargs[@]}"}" $extra
 fi
 exit $rc
