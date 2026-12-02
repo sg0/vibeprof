@@ -332,6 +332,11 @@ per node before the LLM step loads it, e.g. `--model-stage /local/scratch` on Po
 either way, so ranks on a node share one copy of the weights in the page cache; staging keeps the reads off the
 shared file system and makes pages the kernel evicts under memory pressure cheap to read back.
 
+**If LLM-based brief is missing.** If despite passing `--brief --model` the report includes rule-based brief 
+(excluding LLM brief), check `llm-brief.log` in the `../analysis/`folder, and possibly your job output. For e.g.,
+there can be issues when vibeprof is built with a different MPI implementation than the one used to run the 
+application.
+
 ## Overheads
 
 The collector runs inside each application process: same ranks, nodes, CPU binding and GPUs,
