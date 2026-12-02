@@ -52,7 +52,7 @@ prompts:
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp ../llama.cpp      # any recent checkout
-cmake -S . -B build -DLLAMA_CPP_DIR=../llama.cpp -DGGML_CUDA=ON      # or -DGGML_HIP=ON / SYCL / Vulkan; omit for CPU-only
+cmake -S . -B build -DLLAMA_CPP_DIR=../llama.cpp -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="80;90" # or -DGGML_HIP=ON / SYCL / Vulkan; omit for CPU-only
 cmake --build build -j
 ```
 
@@ -65,7 +65,7 @@ llama.cpp is added with `add_subdirectory` and built as static libraries: `llama
 for speculative decoding, sampling and Jinja chat templates. GGML options are passed straight through. Requires
 an MPI-3 library (MPICH, Open MPI, Cray MPICH, Intel MPI, MVAPICH…) and a C++17 compiler. Needs llama.cpp from
 2026-09-24 or later (extended batch API: `common_batch`, `llama_process`); builds without warnings up to `5917b39`
-(2026-11-25).
+(2026-11-25). llama.cpp build times can increase substantially with multi-arch builds.
 
 **Optional: GPU-direct KV transfer.** To keep KV data in GPU memory end to end (`--kv-transport device`, see
 *KV transfer* below), apply the small llama.cpp patch before configuring:
