@@ -68,7 +68,7 @@ Manual use: `LD_PRELOAD=build/libvibeprof.so VIBEPROF_DIR=prof srun ./app`, then
 | `VIBEPROF_DIR` | profile directory |
 | `VIBEPROF_MAX_INSTANCES` | phase instances kept per phase for trend charts (default 5000) |
 | `VIBEPROF_FAKE_PPN=k` | testing only: pretend ranks run k per node |
-| `VIBEPROF_LLM_LAUNCHER` | launcher for the LLM step (default `srun -n 2 --overlap` in a Slurm job, `mpiexec -n 2 --ppn 2` with Cray PALS, else `mpirun -np 2`) |
+| `VIBEPROF_LLM_LAUNCHER` | launcher for the LLM step (default `srun -n 2 --overlap` in a Slurm job, with `--mpi=pmix` (or `mpirun -np 2`) when the engine uses Open MPI; `mpiexec -n 2 --ppn 2` with Cray PALS; else `mpirun -np 2`) |
 | `VIBEPROF_LAUNCHER_STYLE` | override the launcher detection: `srun`, `openmpi`, `pals`, `hydra` or `env` |
 | `VIBEPROF_GPU=auto\|cuda\|none` | GPU measurement (default `auto`: on when an NVIDIA driver with GPUs is found) |
 | `VIBEPROF_CUPTI_LIB`, `VIBEPROF_CUDA_LIB` | locations of `libcupti.so` / `libcuda.so.1` if the search below fails |

@@ -165,6 +165,20 @@ launcher_style() {
 }
 style="${VIBEPROF_LAUNCHER_STYLE:-$(launcher_style)}"
 
+# launcher for the LLM step (2 ranks on one node). Under Slurm, an engine built with Open MPI only forms one
+# MPI job if srun uses PMIx; without it each rank starts alone ("need at least 2 MPI processes").
+default_llm_launcher() {
+  if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+    local eng="$root/../build/vibeprof_llm"
+    if [[ -x "$eng" ]] && ldd "$eng" 2>/dev/null | grep -qE "libmpi\.so\.4[0-9]|libopen-pal|libopen-rte"; then
+      if srun --mpi=list 2>&1 | grep -q pmix; then echo "srun -n 2 --overlap --mpi=pmix"; else echo "mpirun -np 2"; fi
+    else
+      echo "srun -n 2 --overlap"
+    fi
+  elif [[ "$style" == pals ]]; then echo "$launcher -n 2 --ppn 2"
+  else echo "mpirun -np 2"; fi
+}
+
 # ---- Nsight Compute mode: the launcher line is unchanged except that each rank starts through
 # vibeprof-ncu-wrap, which runs the selected ranks under ncu (no LD_PRELOAD collector in this mode)
 if [[ $ncu -eq 1 ]]; then
@@ -241,9 +255,7 @@ if [[ $ncu -eq 1 ]]; then
   echo "vibeprof-srun: $(ls "$out"/ncu/rank-*.ncu-rep | wc -l | tr -d ' ') Nsight Compute report(s) in $out/ncu" >&2
   if [[ $report -eq 1 ]]; then
     if [[ -z "$llm_launcher" ]]; then
-      if [[ -n "${SLURM_JOB_ID:-}" ]]; then llm_launcher="srun -n 2 --overlap"
-      elif [[ "$style" == pals ]]; then llm_launcher="$launcher -n 2 --ppn 2"
-      else llm_launcher="mpirun -np 2"; fi
+      llm_launcher="$(default_llm_launcher)"
     fi
     # shellcheck disable=SC2086
     python3 "$root/tools/vibeprof_report.py" "$out" --ncu-bin "$ncu_bin" --launcher "$llm_launcher" "${rargs[@]+"${rargs[@]}"}" $extra
@@ -319,9 +331,7 @@ if [[ $report -eq 1 ]]; then
     exit $(( rc ? rc : 3 ))
   fi
   if [[ -z "$llm_launcher" ]]; then
-    if [[ -n "${SLURM_JOB_ID:-}" ]]; then llm_launcher="srun -n 2 --overlap"
-    elif [[ "$style" == pals ]]; then llm_launcher="$launcher -n 2 --ppn 2"
-    else llm_launcher="mpirun -np 2"; fi
+    llm_launcher="$(default_llm_launcher)"
   fi
   # shellcheck disable=SC2086
   python3 "$root/tools/vibeprof_report.py" "$out" --launcher "$llm_launcher" "${rargs[@]+"${rargs[@]}"}" $extra

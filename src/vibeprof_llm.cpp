@@ -2153,7 +2153,15 @@ int main(int argc, char ** argv) {
     Args a = parse_args(argc, argv);
     g_verbose = a.verbose;
     common_log_set_verbosity_thold(a.verbose ? LOG_LEVEL_DEBUG : LOG_LEVEL_WARN);
-    if (g_world < 2) fatal("need at least 2 MPI processes (>=1 prefill + >=1 decode)");
+    if (g_world < 2) {
+        // the launcher may have started 2 processes that did not join one MPI job (launcher and MPI library do not match)
+        const char * n = getenv("SLURM_NTASKS");
+        if (!n) n = getenv("PMI_SIZE");
+        if (n && atoi(n) > 1)
+            fatal("this process is alone in MPI_COMM_WORLD although the launcher started %s tasks: the launcher does not "
+                  "match the MPI library vibeprof_llm was built with (Open MPI under Slurm: srun --mpi=pmix, or mpirun)", n);
+        fatal("need at least 2 MPI processes (>=1 prefill + >=1 decode)");
+    }
 
     // ---- node-local topology ----
     MPI_Comm node;
