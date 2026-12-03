@@ -121,6 +121,7 @@ def chart_data(A, M, F):
             "hists": hists, "trends": trends, "sites": sites, "nodes": node_bars, "findings": finds, "metrics": metrics,
             "program": A["run"]["cmdline"] or A["run"]["exe"], "mpi_library": A["run"]["mpi_library"], "warnings": A["warnings"],
             "ncu": NC.chart_data(A["ncu"]) if A.get("ncu") else None, "mpi": True,
+            "cpumem": A["cpumem"]["chart"] if A.get("cpumem") else None,
             "heading": "MPI and GPU kernel performance report" if A.get("ncu") else "MPI performance report"}
 
 
@@ -586,8 +587,35 @@ function render() {
     draw(columns, bb, D.nodes.map(x => ({ label: x.label, value: x.comp, note: x.flagged ? 'flagged' : '', flagged: x.flagged, what: 'mean computation per rank' })),
       it => (D.nodes.some(x => x.flagged) && !it.flagged) ? css('--deemph') : css('--series-1'), fs, it => 'Node ' + it.label);
     table(c, [{ name: 'node' }, { name: 'computation per rank', num: 1 }, { name: 'flagged' }], D.nodes.map(x => [x.label, fs(x.comp), x.flagged ? 'slow node' : ''])); }
+  if (D.cpumem) renderCpuMem(main, draw);
   if (D.ncu) renderNcu(main, draw);
   for (const q of Q) q();
+}
+
+// ---------- CPU and memory counters (--cpu-mem-monitoring) ----------
+function renderCpuMem(main, draw) {
+  const C = D.cpumem;
+  let c = card(main, 'Main thread: on a CPU, waiting for one, or off the CPU', 'Share of each phase\'s exclusive time (mean over ranks). Waiting for a CPU means the thread was ready but no core was free; off the CPU includes blocking MPI waits, I/O and sleeping.' + (C.runqueue ? '' : ' Run-queue delay is not reported by this kernel, so it is counted as off the CPU.'));
+  const SEG = [['run', 'on a CPU', '--series-1'], ['wait', 'waiting for a CPU', '--series-2'], ['blocked', 'off the CPU', '--deemph']];
+  legend(c, SEG.map(s => [s[1], s[2]]));
+  if (!C.phases.length) { h('p', 'empty', 'No phase above 1% of the run.', c); return; }
+  let b = h('div', 'chart', null, c);
+  draw(hbars, b, C.phases.map(p => ({ label: p.label, run: p.run, wait: p.wait, blocked: p.blocked,
+    extra: [{ value: fpct(p.blocked_out), name: 'off the CPU outside MPI' }, { value: fnum(p.cores), name: 'cores busy per rank' }] })), SEG, fpct);
+  table(c, [{ name: 'phase' }, { name: 'on CPU', num: 1 }, { name: 'waiting for a CPU', num: 1 }, { name: 'off CPU', num: 1 }, { name: 'off CPU outside MPI', num: 1 },
+    { name: 'cores busy', num: 1 }, { name: 'kernel CPU', num: 1 }, { name: 'minor faults/s', num: 1 }, { name: 'IPC', num: 1 }, { name: 'LLC MPKI', num: 1 }, { name: 'dTLB MPKI', num: 1 }],
+    C.phases.map(p => [p.label, fpct(p.run), fpct(p.wait), fpct(p.blocked), fpct(p.blocked_out), fnum(p.cores), fpn(p.sys), fnum(p.minflt), fnum(p.ipc), fnum(p.llc), fnum(p.dtlb)]));
+  for (const w of C.warnings) h('p', 'desc', 'Note: ' + w, c);
+  const two = h('div', 'grid2', null, main);
+  if (C.runqueue) { c = card(two, 'Waiting for a CPU per rank', 'Share of rank time the main thread was ready but had no free core. Uneven bars point at busy nodes or ranks sharing cores.');
+    b = h('div', 'chart', null, c);
+    draw(columns, b, C.ranks.map(r => ({ label: r.label, value: r.wait, what: 'waiting for a CPU', node: r.node })), () => css('--series-2'), fpct, it => 'rank ' + it.label + ' · ' + it.node);
+    table(c, [{ name: 'rank' }, { name: 'node' }, { name: 'waiting for a CPU', num: 1 }, { name: 'off CPU', num: 1 }, { name: 'cores busy', num: 1 }, { name: 'allowed cores' }],
+      C.ranks.map(r => [r.label, r.node, fpct(r.wait), fpct(r.blocked), fnum(r.cores), r.allowed + ' (' + r.affinity + ')'])); }
+  c = card(two, 'Peak memory per rank', 'Peak resident memory of each rank process.');
+  b = h('div', 'chart', null, c);
+  draw(columns, b, C.ranks.map(r => ({ label: r.label, value: r.rss, what: 'peak resident memory', node: r.node })), () => css('--series-1'), fb, it => 'rank ' + it.label + ' · ' + it.node);
+  table(c, [{ name: 'rank' }, { name: 'node' }, { name: 'peak memory', num: 1 }], C.ranks.map(r => [r.label, r.node, fb(r.rss)]));
 }
 
 // ---------- GPU kernels from Nsight Compute ----------

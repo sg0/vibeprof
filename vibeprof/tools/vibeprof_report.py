@@ -34,6 +34,7 @@ import vibeprof_analyze as LA  # noqa: E402
 import vibeprof_plot as LP  # noqa: E402
 import vibeprof_model  # noqa: E402
 import vibeprof_ncu as NC  # noqa: E402
+import vibeprof_cpumem as CM  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_LLM_BIN = os.path.normpath(os.path.join(HERE, "..", "..", "build", "vibeprof_llm"))
@@ -244,6 +245,9 @@ def main():
         run, ranks = LA.load(a.profile_dir)
         A, M = LA.analyze(run, ranks)
         F = LA.findings(A, M)
+        if CM.present(ranks):
+            A["cpumem"] = CM.analyze(A, M, ranks)
+            CM.findings(A["cpumem"], A, M, F)
         if launches:
             K = A["ncu"] = NC.analyze(launches, rules, M, nmeta)
             K["warnings"] += warn

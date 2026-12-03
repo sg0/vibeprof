@@ -16,6 +16,7 @@
 //   VIBEPROF_FAKE_PPN=k      testing: report ranks as k-per-node on fake hosts (rank/k)
 //   VIBEPROF_GPU=auto|cuda|none   GPU backend (see gpu_cupti.cpp)
 //   VIBEPROF_KOKKOS_KERNELS=1     also record Kokkos parallel_for/reduce/scan as phases (host view)
+//   VIBEPROF_CPUMEM=1        per-phase CPU, scheduler, page-fault, memory and cache counters (osmon.cpp)
 //
 // Kokkos: with KOKKOS_TOOLS_LIBS=libvibeprof.so, Kokkos profile regions become phases and Kokkos
 // kernel labels name the GPU kernels they launch.
@@ -24,6 +25,7 @@
 #include "gpu_backend.h"
 #include "ops.h"
 #include "mpi_bufs.h"
+#include "osmon.h"
 
 #include <dlfcn.h>
 #include <sys/stat.h>
@@ -116,6 +118,7 @@ struct State {
     int fake_ppn = 0;
     int thread_level = MPI_THREAD_SINGLE;
     GpuBackend * gpu = nullptr;
+    OsMonitor * osmon = nullptr;
     bool kokkos_kernels = false;
 };
 
@@ -335,6 +338,10 @@ void tool_init(int provided) {
     if (s.gpu) s.gpu->on_init(s.rank, s.t0);
     if (const char * k = getenv("VIBEPROF_KOKKOS_KERNELS")) s.kokkos_kernels = atoi(k) != 0;
     if (s.use_mu) s.warnings.push_back("MPI_THREAD_MULTIPLE: computation intervals are approximate when several threads call MPI");
+    std::string why_os;
+    s.osmon = vibeprof_make_os_monitor(&why_os);
+    if (!why_os.empty()) s.warnings.push_back(why_os);
+    if (s.osmon) s.osmon->on_init();   // the MPI_Init thread: its counters stand for the rank's main thread
     s.on = true;
 }
 
@@ -464,6 +471,8 @@ void write_profile() {
     }
     fprintf(f, "],\n\"gpu\": {");
     if (s.gpu) { fprintf(f, "\"backend\": "); jstr(f, s.gpu->name()); s.gpu->write_json(f); }
+    fprintf(f, "},\n\"cpumem\": {");
+    if (s.osmon) s.osmon->write_json(f);
     fprintf(f, "},\n\"warnings\": [");
     for (size_t i = 0; i < s.warnings.size(); ++i) { if (i) fputc(',', f); jstr(f, s.warnings[i]); }
     fprintf(f, "]\n}\n");
@@ -499,6 +508,7 @@ void tool_finalize() {
         if (s.markers_outside_mpi)
             s.warnings.push_back(std::to_string(s.markers_outside_mpi) + " marker call(s) before MPI_Init or after MPI_Finalize were ignored");
         if (s.gpu) s.gpu->on_finalize();
+        if (s.osmon) s.osmon->on_finalize();
         s.on = false;
     }
     write_profile();
@@ -542,6 +552,7 @@ extern "C" void vibeprof_phase_begin(const char * name) {
     s.stack.push_back(Frame{id, t, s.comp_total, s.mpi_total});
     s.phases[id].n++;
     if (s.gpu) s.gpu->on_phase_change(id);
+    if (s.osmon) s.osmon->on_phase_change(id);
 }
 
 extern "C" void vibeprof_phase_end(const char * name) {
@@ -565,6 +576,7 @@ extern "C" void vibeprof_phase_end(const char * name) {
     if (p.inst.size() < s.max_inst) p.inst.push_back(Inst{fr.t0 - s.t0, t - s.t0, s.comp_total - fr.comp0, s.mpi_total - fr.mpi0});
     else p.dropped++;
     if (s.gpu) s.gpu->on_phase_change(current_phase(s));
+    if (s.osmon) s.osmon->on_phase_change(current_phase(s));
 }
 
 extern "C" void vibeprof_mark(const char * name) {

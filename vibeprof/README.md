@@ -74,6 +74,8 @@ Manual use: `LD_PRELOAD=build/libvibeprof.so VIBEPROF_DIR=prof srun ./app`, then
 | `VIBEPROF_CUPTI_LIB`, `VIBEPROF_CUDA_LIB` | locations of `libcupti.so` / `libcuda.so.1` if the search below fails |
 | `VIBEPROF_GPU_API=0` | do not trace CUDA API calls (lower overhead; no phase attribution of GPU work) |
 | `VIBEPROF_KOKKOS_KERNELS=1` | also record each Kokkos `parallel_*` as a phase (host view) |
+| `VIBEPROF_CPUMEM=1` | per-phase CPU and memory counters (`vibeprof-srun --cpu-mem-monitoring`, see below) |
+| `VIBEPROF_CPUMEM_HW=0` | with `VIBEPROF_CPUMEM`: skip the hardware (cache, TLB, IPC) counters |
 
 ## Phase markers (optional)
 
@@ -141,6 +143,48 @@ tests/gpu_validate.sh real gpu-validate-real      # GPU_AWARE=1 adds the GPU-awa
 
 The script runs `gpu_toy` with injected problems and prints PASS/FAIL per scenario.
 Without a GPU, `tests/gpu_validate.sh sim` runs the same scenarios on the simulator.
+
+## CPU and memory counters (`--cpu-mem-monitoring`)
+
+For CPU-only and hybrid CPU-GPU codes, `scripts/vibeprof-srun --cpu-mem-monitoring -- <launcher> ...` adds
+per-phase counters that every process can read about itself, without root or eBPF. The collector samples
+them at each phase change and attributes each interval to the innermost phase, like its computation and MPI
+time.
+
+| Counter | Scope | Source |
+|---|---|---|
+| on a CPU / waiting for a CPU (run queue) / off the CPU | main thread | thread CPU clock, `/proc/thread-self/schedstat` |
+| user and system (kernel) CPU time, cores kept busy | process (all threads) | `getrusage` |
+| minor and major page faults, context switches, block I/O | process | `getrusage` |
+| resident memory at phase boundaries, peak memory | process | `/proc/self/statm`, `getrusage` |
+| core migrations, allowed cores (affinity), `OMP_NUM_THREADS` | main thread / process | `sched_getcpu`, `sched_getaffinity` |
+| node memory available and load, at start and end | node | `/proc/meminfo`, `/proc/loadavg` |
+| cycles, instructions (IPC), last-level-cache references and misses, L1D and dTLB misses | main thread, user space | `perf_event_open` |
+
+The hardware counters need `kernel.perf_event_paranoid` at 2 or lower, the usual default
+(`cat /proc/sys/kernel/perf_event_paranoid`). Where they are not allowed or not available (some virtual
+machines and containers), the report says so and the other counters still work. Some kernels do not keep
+run-queue delay (schedstats); time waiting for a CPU then counts as off the CPU, also with a note.
+
+Findings:
+
+| Finding | Meaning | Typical fix |
+|---|---|---|
+| CPU contention in phase X | the main thread is ready but waits for a free core | bind ranks and threads to their own cores, fewer threads than cores, a core left for the OS |
+| ranks sleep outside MPI | off the CPU outside MPI (and CUDA) calls: file I/O, pages read from disk, locks, sleeping waits | overlap or batch I/O, read input once, node-local scratch |
+| much CPU time in the kernel | system time from first-touch page faults or system calls | allocate once outside the loop, pool allocators, huge pages |
+| threads mostly idle | cores kept busy well below `OMP_NUM_THREADS` while the main thread computes | parallelize serial parts, balance threads, merge parallel regions |
+| memory-bound on the CPU | low IPC with many last-level-cache misses (main thread) | tiling, contiguous layouts, NUMA first touch |
+| many TLB misses | dTLB misses per 1000 instructions high | huge pages, memory-order traversal |
+| ranks share cores / not bound | overlapping affinity, or the main thread moves between cores | launcher binding options, `OMP_PLACES`/`OMP_PROC_BIND` |
+| node memory nearly full, memory differs between ranks | little memory left at the end; uneven peak memory | fewer ranks per node; balanced data distribution |
+
+CPU contention also shows up as computation in the MPI analysis, so the contention finding names the
+imbalance findings of the same phase that it inflates. The report adds a chart of on-CPU, waiting and
+off-CPU time per phase, run-queue waiting per rank, and peak memory per rank; the LLM interpretation gets
+all of it with metric ids. Limits: per-phase on-CPU, run-queue and hardware counts cover the thread that
+called `MPI_Init` (for OpenMP, the master thread); process-wide CPU time covers all threads. Migrations
+are only seen at phase changes.
 
 ## GPU kernel metrics (NVIDIA Nsight Compute)
 
@@ -353,6 +397,9 @@ also pays for the measurement:
 - **Memory:** per-rank tables per (phase, operation, call site), up to `VIBEPROF_MAX_INSTANCES` phase
   instances, and the CUPTI buffers.
 - **I/O:** each rank writes one JSON file at `MPI_Finalize`, after the application's own work.
+- **CPU and memory counters (`--cpu-mem-monitoring`):** one sample per phase change, about 1.5 µs
+  measured without hardware counters, plus one read per hardware-counter group. Negligible unless phases
+  change hundreds of thousands of times per second.
 - **Nsight Compute (`--ncu`):** a separate, much more intrusive mode: kernels are replayed and serialized
   (see "Cost" under GPU kernel metrics). Use it for per-kernel diagnosis, not for timing.
 - **After the run:** the analysis and the optional LLM step (including `--model-stage`) start once the

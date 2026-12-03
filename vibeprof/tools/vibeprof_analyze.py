@@ -598,7 +598,7 @@ def demangle(names):
 def impact_phrase(f):
     """'impact ≈ 1.2 s per rank, 8.0% of wall' for run-level findings; GPU kernel findings (Nsight Compute) carry
     their own wording relative to profiled kernel time."""
-    if f.get("basis") == "kernel":
+    if f.get("impact_note"):
         return f["impact_note"]
     return "impact ≈ %s per rank, %s of wall" % (fmt(f["impact_s"], "s"), fmt(f["impact_pct"], "%"))
 
@@ -1085,6 +1085,9 @@ def facts_sheet(A, M, F, phase=None):
         if cl:
             out.append("COMMUNICATION PATTERN")
             out += ["  " + l for l in cl]
+    if phase is None and A.get("cpumem"):
+        import vibeprof_cpumem
+        out.append(vibeprof_cpumem.facts_block(A["cpumem"], M))
     if phase is None and A.get("ncu"):
         import vibeprof_ncu
         out.append(vibeprof_ncu.facts_block(A["ncu"], M))
@@ -1096,7 +1099,7 @@ def facts_sheet(A, M, F, phase=None):
         if phase and f.get("basis") == "kernel":
             continue
         out.append("  [%s] %s%s. %s Evidence: %s. Suggested next step: %s" % (
-            f["id"], f["title"], "" if f.get("info") else " (%s)" % (f["impact_note"] if f.get("basis") == "kernel" else
+            f["id"], f["title"], "" if f.get("info") else " (%s)" % (f["impact_note"] if f.get("impact_note") else
                                                                  "impact %s, %s of wall" % (fmt(f["impact_s"], "s"), fmt(f["impact_pct"], "%"))),
             f["text"], ", ".join(f["evidence"]), f.get("suggestion", "")))
     return "\n".join(out)
@@ -1198,6 +1201,9 @@ def brief_report(A, M, F, top=3):
     """Short interpretation + suggestions, no LLM."""
     g = lambda k: fmt(M.get(k)["value"], M.get(k)["unit"])
     causes = [f for f in F if not f.get("info") and not f.get("symptom")]
+    # findings with run-level impact (MPI, CPU/memory) by impact; those measured against another base
+    # (GPU kernel time, a phase's computation) after them, in their own order
+    causes.sort(key=lambda f: (bool(f.get("impact_note")), -f["impact_s"] if not f.get("impact_note") else 0.0))
     symptoms = [f for f in F if f.get("symptom")]
     info = [f for f in F if f.get("info")]
     mf = M.get("run.mpi_frac")["value"]
@@ -1206,7 +1212,7 @@ def brief_report(A, M, F, top=3):
         limit = ("communication" if mf >= 100 * TH["mpi_bound"] else "computation") if not causes else (main["title"] if re.match(r"[A-Z]{2}|[A-Z]\w*_", main["title"]) else main["title"][0].lower() + main["title"][1:])
         verdict = ("%s ranks ran for %s, with %s of rank time inside MPI. The biggest opportunity: %s (%s)."
                    % (g("run.ranks"), g("run.wall"), g("run.mpi_frac"), limit,
-                      main["impact_note"] if main.get("basis") == "kernel" else "about %s of the run" % fmt(main["impact_pct"], "%")))
+                      main["impact_note"] if main.get("impact_note") else "about %s of the run" % fmt(main["impact_pct"], "%")))
         if symptoms and any(s.get("caused_by") for s in symptoms):
             waited = sum(s["impact_s"] for s in symptoms if s.get("caused_by"))
             src = sorted({c for s_ in symptoms for c in s_.get("caused_by", [])}, key=lambda x: int(x[1:]))
@@ -1221,7 +1227,7 @@ def brief_report(A, M, F, top=3):
         out.append("**Top issues:**")
         out.append("")
         for i, f in enumerate(items, 1):
-            out.append("%d. **%s** (%s, %s). %s" % (i, f["title"], f["id"], f["impact_note"] if f.get("basis") == "kernel"
+            out.append("%d. **%s** (%s, %s). %s" % (i, f["title"], f["id"], f["impact_note"] if f.get("impact_note")
                                                  else "≈%s of the run" % fmt(f["impact_pct"], "%"), f["text"]))
             out.append("   *Suggestion:* " + f["suggestion"])
         out.append("")
@@ -1277,6 +1283,9 @@ def deterministic_report(A, M, F):
         out += ["", "| copy | host memory | by MPI | time per rank | bytes (all ranks) |", "|---|---|---|---:|---:|"]
         for e in G["copy_table"][:8]:
             out.append("| %s | %s | %s | %s | %s |" % (e["kind"], e["host"] or "-", "yes" if e["by_mpi"] else "", fmt(e["time"], "s"), fmt(e["bytes"], "B")))
+    if A.get("cpumem"):
+        import vibeprof_cpumem
+        out.append(vibeprof_cpumem.report_md(A["cpumem"], M).rstrip("\n"))
     if A.get("ncu"):
         import vibeprof_ncu
         out.append(vibeprof_ncu.report_md(A["ncu"], M).rstrip("\n"))

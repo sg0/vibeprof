@@ -29,6 +29,10 @@
 #   --report-args STR    extra arguments for vibeprof_report.py, e.g. "--map-reduce --ctx 16384"
 #   --gpu MODE           GPU measurement: auto (default: on when NVIDIA GPUs and CUPTI are found),
 #                        cuda (warn if unavailable) or none
+#   --cpu-mem-monitoring per-phase CPU and memory counters, no privileges needed: main thread on a CPU / waiting
+#                        for a CPU (run queue) / off the CPU, cores busy, kernel CPU time, page faults, memory,
+#                        core migrations, and cache/TLB/IPC hardware counters when perf_event_paranoid <= 2
+#                        (VIBEPROF_CPUMEM_HW=0 skips the hardware counters)
 #   --kokkos             Kokkos applications: set KOKKOS_TOOLS_LIBS so Kokkos profile regions become
 #                        phases and Kokkos kernel labels name the GPU kernels
 #   -h, --help
@@ -77,7 +81,7 @@ vibeprof_build() {
   echo "$(cd "$1/.." && pwd)/build/vibeprof"
 }
 lib="${VIBEPROF_LIB:-}"
-out=""; report=1; rargs=(); llm_launcher="${VIBEPROF_LLM_LAUNCHER:-}"; extra=""; gpu=""; kokkos=0
+out=""; report=1; rargs=(); llm_launcher="${VIBEPROF_LLM_LAUNCHER:-}"; extra=""; gpu=""; kokkos=0; cpumem=0
 ncu=0; ncu_ranks=0; ncu_set=detailed; ncu_kernels=""; ncu_count=50; ncu_skip=0; ncu_lockstep=0; ncu_peers=auto; ncu_args=""
 ncu_bin="${VIBEPROF_NCU:-}"
 
@@ -97,6 +101,7 @@ while [[ $# -gt 0 ]]; do
     --report-args)   extra="$2"; shift 2 ;;
     --gpu)           gpu="$2"; shift 2 ;;
     --kokkos)        kokkos=1; shift ;;
+    --cpu-mem-monitoring|--cpumem) cpumem=1; shift ;;
     --ncu)           ncu=1; shift ;;
     --ncu-ranks)     ncu=1; ncu_ranks="$2"; shift 2 ;;
     --ncu-set)       ncu=1; ncu_set="$2"; shift 2 ;;
@@ -141,6 +146,10 @@ mkdir -p "$out"; out="$(cd "$out" && pwd)"
 # variables for the ranks: the preload, the profile directory, and the vibeprof settings in effect
 vars=("LD_PRELOAD=$lib" "VIBEPROF_DIR=$out")
 [[ -n "$gpu" ]] && vars+=("VIBEPROF_GPU=$gpu")
+if [[ $cpumem -eq 1 ]]; then
+  vars+=("VIBEPROF_CPUMEM=1")
+  [[ -n "${VIBEPROF_CPUMEM_HW:-}" ]] && vars+=("VIBEPROF_CPUMEM_HW=$VIBEPROF_CPUMEM_HW")
+fi
 [[ $kokkos -eq 1 && $ncu -eq 0 ]] && vars+=("KOKKOS_TOOLS_LIBS=${abs[${#abs[@]}-1]}")
 for v in VIBEPROF VIBEPROF_MAX_INSTANCES VIBEPROF_CUPTI_LIB VIBEPROF_CUDA_LIB VIBEPROF_GPU_API VIBEPROF_KOKKOS_KERNELS VIBEPROF_FAKE_PPN; do
   [[ -n "${!v:-}" ]] && vars+=("$v=${!v}")

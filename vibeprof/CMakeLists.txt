@@ -11,7 +11,7 @@ find_package(MPI REQUIRED COMPONENTS C CXX)
 option(VIBEPROF_BUILD_TESTS "build the test programs (toy, simulated GPU, gpu_toy)" ON)
 
 # collector: markers + MPI wrappers (LD_PRELOAD or link)
-add_library(vibeprof SHARED src/collector.cpp src/gpu_cupti.cpp)
+add_library(vibeprof SHARED src/collector.cpp src/gpu_cupti.cpp src/osmon.cpp)
 target_include_directories(vibeprof PUBLIC include PRIVATE src)
 target_link_libraries(vibeprof PRIVATE MPI::MPI_CXX ${CMAKE_DL_LIBS})
 
