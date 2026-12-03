@@ -209,6 +209,7 @@ if [[ $ncu -eq 1 ]]; then
   if [[ -n "$ncu_args" ]]; then read -r -a ua <<< "$ncu_args"; nopts+=("${ua[@]}"); fi
   mkdir -p "$out/ncu"
   rm -f "$out"/ncu/rank-*.ncu-rep "$out"/ncu/rank-*.raw.csv "$out"/ncu/rank-*.rules.csv "$out"/ncu/rank-*.log
+  rm -rf "$out"/ncu/.claim-rank-*
   { echo "NCU=$ncu_bin"; echo "RANKS=$ncu_ranks"; echo "LOCKSTEP=$ncu_lockstep"; echo "PEERS=$ncu_peers"; echo "NODES=$nodes"
     if has_opt --log-file; then echo "LOGFILE=1"; else echo "LOGFILE=0"; fi
     echo "--"; for o in "${nopts[@]}"; do echo "$o"; done; } > "$out/ncu/wrap.conf"

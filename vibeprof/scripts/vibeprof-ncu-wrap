@@ -5,7 +5,7 @@
 #   <launcher> [launcher args] vibeprof-ncu-wrap NCU_DIR <app> [app args]
 #
 # NCU_DIR/wrap.conf (written by vibeprof-srun) holds KEY=VALUE settings, a line "--", then one ncu option per line.
-# The rank comes from the launcher's environment (PMI_RANK, PALS_RANKID, SLURM_PROCID, OMPI_COMM_WORLD_RANK, ...);
+# The rank comes from the launcher's environment (OMPI_COMM_WORLD_RANK, PMIX_RANK, PMI_RANK, PALS_RANKID, SLURM_PROCID, ...);
 # a process started without a launcher is rank 0. Reports: NCU_DIR/rank-NNNNNN.ncu-rep, logs NCU_DIR/rank-NNNNNN.log.
 set -u
 dir="$1"; shift
@@ -13,9 +13,11 @@ conf="$dir/wrap.conf"
 [[ -r "$conf" ]] || { echo "vibeprof-ncu-wrap: cannot read $conf" >&2; exec "$@"; }
 
 first() { local v; for v in "$@"; do if [[ -n "${!v:-}" ]]; then echo "${!v}"; return; fi; done; }
-rank="$(first PMI_RANK PALS_RANKID SLURM_PROCID OMPI_COMM_WORLD_RANK PMIX_RANK MV2_COMM_WORLD_RANK)"; rank="${rank:-0}"
-lrank="$(first PALS_LOCAL_RANKID SLURM_LOCALID OMPI_COMM_WORLD_LOCAL_RANK MPI_LOCALRANKID MV2_COMM_WORLD_LOCAL_RANK PMI_LOCAL_RANK)"; lrank="${lrank:-0}"
-size="$(first PMI_SIZE SLURM_NTASKS OMPI_COMM_WORLD_SIZE PMIX_SIZE MV2_COMM_WORLD_SIZE)"; size="${size:-1}"
+# The MPI library's own variables come first: they are set by whatever started this process. Slurm's come last,
+# because mpirun/mpiexec run inside a Slurm job pass the batch step's SLURM_PROCID=0 on to every rank.
+rank="$(first OMPI_COMM_WORLD_RANK PMIX_RANK MV2_COMM_WORLD_RANK PMI_RANK PALS_RANKID SLURM_PROCID)"; rank="${rank:-0}"
+lrank="$(first OMPI_COMM_WORLD_LOCAL_RANK MPI_LOCALRANKID MV2_COMM_WORLD_LOCAL_RANK PMI_LOCAL_RANK PALS_LOCAL_RANKID SLURM_LOCALID)"; lrank="${lrank:-0}"
+size="$(first OMPI_COMM_WORLD_SIZE MV2_COMM_WORLD_SIZE PMI_SIZE SLURM_NTASKS)"; size="${size:-1}"
 
 NCU=ncu RANKS=0 LOCKSTEP=0 PEERS=auto NODES=1 LOGFILE=0
 args=(); in_args=0
@@ -52,6 +54,11 @@ count_selected() {
 if ! selected "$RANKS"; then exec "$@"; fi
 
 name="$(printf 'rank-%06d' "$rank")"
+# one report per rank: if another process already claimed this rank (rank detection failed), keep both reports
+if ! mkdir "$dir/.claim-$name" 2> /dev/null; then
+  echo "vibeprof-ncu-wrap: rank $rank claimed twice (pid $$); the launcher's rank variable was not found" >&2
+  name="$name-p$$"
+fi
 extra=(-f -o "$dir/$name")
 [[ "$LOGFILE" == 1 ]] && extra+=(--log-file "$dir/$name.log")
 if [[ "$LOCKSTEP" == 1 ]]; then
