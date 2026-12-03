@@ -251,6 +251,7 @@ def main():
         if launches:
             K = A["ncu"] = NC.analyze(launches, rules, M, nmeta)
             K["warnings"] += warn
+            K["ranks_spec"] = NC.run_meta(a.profile_dir).get("ranks", "")
             NC.findings(K, M, F)
         sheet = LA.facts_sheet(A, M, F)
         brief = LA.brief_report(A, M, F)
@@ -260,6 +261,7 @@ def main():
         M = LA.Metrics()
         K = NC.analyze(launches, rules, M, nmeta)
         K["warnings"] += warn
+        K["ranks_spec"] = meta.get("ranks", "")
         F = []
         NC.findings(K, M, F)
         A = NC.gpu_only_A(K, M, meta)

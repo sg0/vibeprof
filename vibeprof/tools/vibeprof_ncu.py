@@ -545,9 +545,10 @@ def findings(K, M, F, n_procs=None):
     top = K["kernels"][0] if K["kernels"] else None
     add("ncu_summary", 0.0, "%s kernel launches of %s kernels profiled on %s GPU(s)" % (
         fmt(K["launches"]), fmt(len(K["kernels"])), fmt(M.get("ncu.gpus")["value"])),
-        "Nsight Compute profiled %s launches in %s process(es)%s; the top kernel%s. Per-kernel metrics come from replaying "
+        "Nsight Compute profiled %s launches in %s process(es)%s%s; the top kernel%s. Per-kernel metrics come from replaying "
         "each kernel with locked clocks, so durations are comparable between kernels, not with the run's timing."
         % (fmt(K["launches"]), fmt(M.get("ncu.processes")["value"]),
+           " (ranks selected with --ncu-ranks: %s)" % K["ranks_spec"] if K.get("ranks_spec") else "",
            " (%s)" % ", ".join(K["devnames"]) if K["devnames"] else "",
            " is %s with %s of profiled kernel time" % (top["display"], fmt(top["share"], "%")) if top else ""),
         [K["ids"]["launches"], K["ids"]["procs"], K["ids"]["gpus"], K["ids"]["total"]] + ([top["ids"]["share"]] if top and "ids" in top else []),
@@ -734,7 +735,7 @@ FACTS
 def gpu_only_A(K, M, run_meta):
     """Stand-in for the MPI analysis dict where code only needs these fields."""
     return {"n_ranks": int(M.get("ncu.processes")["value"]), "run": {"cmdline": run_meta.get("cmdline", ""), "exe": run_meta.get("exe", ""),
-            "mpi_library": ""}, "ncu": K, "mpi": False}
+            "mpi_library": ""}, "ncu": K, "mpi": False, "ncu_ranks": run_meta.get("ranks", "")}
 
 
 def facts_sheet(K, M, F, run_meta):

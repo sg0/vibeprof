@@ -130,7 +130,8 @@ def chart_data_gpu_only(A, M, F):
     K = A["ncu"]
     g = lambda k: M.get(k)
     tiles = [{"label": "Processes / GPUs profiled", "value": "%d / %d" % (g("ncu.processes")["value"], g("ncu.gpus")["value"]),
-              "id": g("ncu.gpus")["id"]},
+              "id": g("ncu.gpus")["id"], "note": ("all ranks" if A["ncu_ranks"] == "all" else "rank%s %s only · --ncu-ranks all profiles every rank"
+                       % ("" if A["ncu_ranks"].isdigit() else "s", A["ncu_ranks"])) if A.get("ncu_ranks") else None},
              {"label": "Kernel launches profiled", "value": LA.fmt(g("ncu.launches")["value"]), "id": g("ncu.launches")["id"]},
              {"label": "Profiled kernel time", "value": LA.fmt(g("ncu.kernel_time")["value"], "s"), "id": g("ncu.kernel_time")["id"]}]
     if K["kernels"] and "ids" in K["kernels"][0]:
