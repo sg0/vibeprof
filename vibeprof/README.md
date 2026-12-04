@@ -259,6 +259,33 @@ ranks, a kernel filter and a capped launch count, and start with `--ncu-set basi
 reports `ERR_NVGPUCTRPERM`, the system does not let users read GPU performance counters. `vibeprof-srun`
 says so, and the site has to allow it.
 
+## Comparing two profiles
+
+`tools/vibeprof_compare.py BASELINE NEW` compares two profiles of the same application, for example before
+and after a code change, two node counts or two systems. Both are analyzed exactly as for a single report,
+and the comparison then:
+
+- lists configuration differences that make the runs unequal (ranks, nodes, program line, MPI library, data
+  collected);
+- matches metrics by name and gives the change of each (relative, or in percentage points for shares);
+- splits the change of each significant phase into computation, MPI and waiting;
+- matches the findings of both runs: resolved, new, and still present with their impact in each run.
+
+```bash
+tools/vibeprof_compare.py vibeprof-7895835.234508 vibeprof-7898580.085321            # rule-based
+tools/vibeprof_compare.py BASE NEW --brief --model ~/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf \
+  --launcher "mpiexec -n 2 --ppn 2" --ask "Did the new partitioning reduce the MPI waiting?"
+```
+
+Outputs go to `NEW/analysis/compare-<BASELINE name>/` (or `-o DIR`): `compare.md`, `compare.html` (verdict,
+main changes, configuration differences, comparison findings, phase times side by side, all changed metrics),
+`compare-facts.txt` and `compare.json`. With `--model`, the LLM writes a comparison brief (`--brief`) or report
+from the comparison facts; every number has an id and the text is validated as for a single profile. The LLM
+options (`--launcher`, `--llm-bin`, `--ask`, `--model-stage`, ...) are those of `vibeprof_report.py`, and
+`--label-base`/`--label-new` name the runs in the text. Profiles with different data (e.g. MPI-only against
+Nsight Compute-only) share no metrics; the comparison then says so and only sets the findings side by side.
+Each profile is a single run, so changes of a few percent may be run-to-run noise.
+
 ## Outputs (`DIR/analysis/`)
 
 | File | Content |

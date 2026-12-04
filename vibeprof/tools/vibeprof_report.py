@@ -188,16 +188,56 @@ def read_questions(path):
     return [l.strip() for l in body.splitlines() if l.strip() and not l.lstrip().startswith("#")]
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("profile_dir")
-    ap.add_argument("-o", "--out", help="output directory (default: PROFILE/analysis)")
-    ap.add_argument("--png", action="store_true", help="also write static PNG figures")
-    ap.add_argument("--brief", action="store_true", help="short interpretation: verdict + top issues + suggestions")
+def analyze_profile(profile_dir, ncu_bin="ncu"):
+    """Analysis of one profile (MPI rank profiles and/or Nsight Compute reports), as the report shows it.
+    -> dict: A, M, F, sheet, brief, summary, has_mpi, K (Nsight Compute analysis or None)."""
+    has_mpi = bool(glob.glob(os.path.join(profile_dir, "rank-*.json")))
+    has_ncu = NC.has_ncu(profile_dir)
+    if not has_mpi and not has_ncu:
+        sys.exit("vibeprof: no rank profiles (rank-*.json) or Nsight Compute reports (ncu/*.ncu-rep) in %s" % profile_dir)
+    launches, K, warn = [], None, []
+    if has_ncu:
+        warn = NC.export(profile_dir, ncu_bin)
+        for x in warn:
+            print("vibeprof: " + x, file=sys.stderr)
+        launches, rules, nmeta = NC.load(profile_dir)
+        if not launches and not has_mpi:
+            sys.exit("vibeprof: no profiled kernel launches in %s" % NC.ncu_dir(profile_dir))
+    if has_mpi:
+        run, ranks = LA.load(profile_dir)
+        A, M = LA.analyze(run, ranks)
+        F = LA.findings(A, M)
+        if CM.present(ranks):
+            A["cpumem"] = CM.analyze(A, M, ranks)
+            CM.findings(A["cpumem"], A, M, F)
+        if launches:
+            K = A["ncu"] = NC.analyze(launches, rules, M, nmeta)
+            K["warnings"] += warn
+            K["ranks_spec"] = NC.run_meta(profile_dir).get("ranks", "")
+            NC.findings(K, M, F)
+        sheet = LA.facts_sheet(A, M, F)
+        brief = LA.brief_report(A, M, F)
+        summary = LA.deterministic_report(A, M, F)
+    else:
+        meta = NC.run_meta(profile_dir)
+        M = LA.Metrics()
+        K = NC.analyze(launches, rules, M, nmeta)
+        K["warnings"] += warn
+        K["ranks_spec"] = meta.get("ranks", "")
+        F = []
+        NC.findings(K, M, F)
+        A = NC.gpu_only_A(K, M, meta)
+        sheet = NC.facts_sheet(K, M, F, meta)
+        brief = NC.brief_report(K, M, F, meta)
+        summary = NC.deterministic_report(K, M, F, meta)
+    return {"A": A, "M": M, "F": F, "sheet": sheet, "brief": brief, "summary": summary, "has_mpi": has_mpi, "K": K}
+
+
+def add_llm_args(ap):
+    """Options of the LLM step (and of Nsight Compute export), shared with vibeprof_compare.py."""
     ap.add_argument("--model", help="GGUF model for the LLM interpretation: a path, or hf:<owner>/<repo>/<file.gguf> "
                                     "(downloaded once into $VIBEPROF_MODEL_DIR, default ~/.cache/vibeprof/models); "
                                     "omit for the rule-based report only")
-    ap.add_argument("--map-reduce", action="store_true", help="LLM: one note per top-level phase, then a combined report")
     ap.add_argument("--ask", action="append", default=[], metavar="TEXT",
                     help="question or focus for the LLM, answered first (repeatable), e.g. "
                          "--ask \"How severe is the load imbalance and how can it be mitigated?\"")
@@ -215,7 +255,9 @@ def main():
     ap.add_argument("--llm-args", default="", help="extra vibeprof_llm arguments, e.g. \"-ngl 99\"")
     ap.add_argument("--ncu-bin", default=os.environ.get("VIBEPROF_NCU", "ncu"),
                     help="ncu executable for exporting Nsight Compute reports in PROFILE/ncu (env VIBEPROF_NCU)")
-    a = ap.parse_args()
+
+
+def read_all_questions(a, ap):
     questions = list(a.ask)
     if a.ask_file:
         try:
@@ -226,48 +268,24 @@ def main():
     if questions and not a.model:
         print("vibeprof: --ask needs --model (an LLM answers the questions); writing the rule-based report only",
               file=sys.stderr)
+    return questions
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("profile_dir")
+    ap.add_argument("-o", "--out", help="output directory (default: PROFILE/analysis)")
+    ap.add_argument("--png", action="store_true", help="also write static PNG figures")
+    ap.add_argument("--brief", action="store_true", help="short interpretation: verdict + top issues + suggestions")
+    ap.add_argument("--map-reduce", action="store_true", help="LLM: one note per top-level phase, then a combined report")
+    add_llm_args(ap)
+    a = ap.parse_args()
+    questions = read_all_questions(a, ap)
 
     out = a.out or os.path.join(a.profile_dir, "analysis")
-    has_mpi = bool(glob.glob(os.path.join(a.profile_dir, "rank-*.json")))
-    has_ncu = NC.has_ncu(a.profile_dir)
-    if not has_mpi and not has_ncu:
-        sys.exit("vibeprof: no rank profiles (rank-*.json) or Nsight Compute reports (ncu/*.ncu-rep) in %s" % a.profile_dir)
+    P = analyze_profile(a.profile_dir, a.ncu_bin)
     os.makedirs(out, exist_ok=True)
-    launches, K = [], None
-    if has_ncu:
-        warn = NC.export(a.profile_dir, a.ncu_bin)
-        for x in warn:
-            print("vibeprof: " + x, file=sys.stderr)
-        launches, rules, nmeta = NC.load(a.profile_dir)
-        if not launches and not has_mpi:
-            sys.exit("vibeprof: no profiled kernel launches in %s" % NC.ncu_dir(a.profile_dir))
-    if has_mpi:
-        run, ranks = LA.load(a.profile_dir)
-        A, M = LA.analyze(run, ranks)
-        F = LA.findings(A, M)
-        if CM.present(ranks):
-            A["cpumem"] = CM.analyze(A, M, ranks)
-            CM.findings(A["cpumem"], A, M, F)
-        if launches:
-            K = A["ncu"] = NC.analyze(launches, rules, M, nmeta)
-            K["warnings"] += warn
-            K["ranks_spec"] = NC.run_meta(a.profile_dir).get("ranks", "")
-            NC.findings(K, M, F)
-        sheet = LA.facts_sheet(A, M, F)
-        brief = LA.brief_report(A, M, F)
-        summary = LA.deterministic_report(A, M, F)
-    else:
-        meta = NC.run_meta(a.profile_dir)
-        M = LA.Metrics()
-        K = NC.analyze(launches, rules, M, nmeta)
-        K["warnings"] += warn
-        K["ranks_spec"] = meta.get("ranks", "")
-        F = []
-        NC.findings(K, M, F)
-        A = NC.gpu_only_A(K, M, meta)
-        sheet = NC.facts_sheet(K, M, F, meta)
-        brief = NC.brief_report(K, M, F, meta)
-        summary = NC.deterministic_report(K, M, F, meta)
+    A, M, F, sheet, brief, summary, has_mpi, K = (P[k] for k in ("A", "M", "F", "sheet", "brief", "summary", "has_mpi", "K"))
     w = lambda name, s: open(os.path.join(out, name), "w").write(s)
     w("metrics.json", json.dumps(LA.to_json(A, M, F) if has_mpi else {"metrics": M.items, "findings": F}, indent=1))
     w("findings.json", json.dumps(F, indent=1))
